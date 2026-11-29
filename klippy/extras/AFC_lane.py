@@ -1210,13 +1210,14 @@ class AFCLane:
             self.unit_obj.lane_not_ready(self)
 
     def _creator5_runout(self):
-        """Creator 5 tool runout: pause, then switch to the runout lane, or ask.
+        """Creator 5 tool runout: switch to the runout lane, or pause and ask.
 
         Runs from the filament sensor's reactor callback, like Klipper's own
         runout handling: stop the print after its current line, keep that
         position for the switch to return to, then run the rest as G-code
         (holding the G-code mutex). C5_FILAMENT_RUNOUT retracts the empty
-        filament and either switches to TO straight away or shows the prompt.
+        filament and either switches to TO straight away, without pausing the
+        print, or pauses and shows the prompt.
         """
         tool = self.extruder_obj.creator5_tool_index
         to = None
@@ -1247,8 +1248,12 @@ class AFCLane:
         else:
             self.logger.info("Infinite Spool: T%d ran out, switching to T%d" % (tool, to))
         try:
-            self.gcode.run_script("PAUSE\nC5_FILAMENT_RUNOUT TOOL=%d%s"
-                                  % (tool, "" if to is None else " TO=%d" % to))
+            if to is None:
+                self.gcode.run_script("PAUSE\nC5_FILAMENT_RUNOUT TOOL=%d" % tool)
+            else:
+                # No PAUSE: the print only stops for the switch, which resumes
+                # it; a failed switch pauses it (AFC_error)
+                self.gcode.run_script("C5_FILAMENT_RUNOUT TOOL=%d TO=%d" % (tool, to))
         except Exception as exc:
             self.afc.error.AFC_error("Creator 5 runout handling failed: %s" % (exc,))
 

@@ -1792,15 +1792,18 @@ class Creator5Toolchanger:
         return bool(extruder.tool_start_state)
 
     def cmd_runout_switch(self, gcmd):
-        """Continue a print paused by TOOL's runout on tool TO."""
+        """Continue a print stopped or paused by TOOL's runout on tool TO."""
         tool = gcmd.get_int('TOOL', minval=0, maxval=3)
         to = gcmd.get_int('TO', minval=0, maxval=3)
         temp = gcmd.get_float('TEMP', None, above=0.)
         if to == tool:
             raise gcmd.error('TO must be a different tool than TOOL')
         afc = self.printer.lookup_object('AFC')
-        if not afc.function.is_paused():
-            raise gcmd.error('The print is not paused')
+        # An infinite-spool runout only stops the print (send_pause_command);
+        # the operator's switch from the runout prompt comes while paused
+        if not (afc.function.is_paused()
+                or self.printer.lookup_object('pause_resume').pause_command_sent):
+            raise gcmd.error('The print is not stopped for a runout')
         source = 'extruder' if tool == 0 else 'extruder%d' % tool
         target = 'extruder' if to == 0 else 'extruder%d' % to
         lane = self._afc_lane(afc, source)
