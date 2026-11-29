@@ -382,6 +382,7 @@ class Creator5Toolchanger:
             ('C5_WHEEL_CLOG', self.cmd_wheel_runout),
             ('C5_RUNOUT_SWITCH', self.cmd_runout_switch),
             ('C5_TOOL_PURGE', self.cmd_purge),
+            ('C5_CLEAR_NEED_PURGE', self.cmd_clear_need_purge),
             ('C5_MOVE_TO_PURGE_BUCKET', self.cmd_move_to_purge_bucket),
             ('C5_LEAVE_PURGE_BUCKET', self.cmd_leave_purge_bucket),
             ('C5_CHECK_BUILD_PLATE', self.cmd_check_build_plate),
@@ -427,9 +428,12 @@ class Creator5Toolchanger:
         self.prev_set_pressure_advance = None
         self.prev_set_gcode_offset = None
         self._tool_pa_memory = {}
+        self._afc = None
         self.printer.register_event_handler('klippy:ready', self._handle_ready)
 
     def _handle_ready(self):
+        # Looked up once, so the polled get_status doesn't search for it
+        self._afc = self.printer.lookup_object('AFC', None)
         # Match the C5 multi-MCU homing window without changing Kalico's
         # default for printers that do not load this toolchanger.
         danger = self.printer.lookup_object('danger_options', None)
@@ -2611,6 +2615,24 @@ class Creator5Toolchanger:
                           % (attached, length, self.purge_x, self.purge_y))
         self._with_motion(gcmd, purge)
 
+    def cmd_clear_need_purge(self, gcmd):
+        """Clear AFC's new-filament mark (need_purge) for tool T.
+
+        Print start calls this after purging a tool whose filament was pushed
+        in without a load, and a finished load calls it too. It never moves or
+        heats anything. Without AFC it does nothing.
+        """
+        tool = gcmd.get_int('T', minval=0, maxval=3)
+        afc = self.printer.lookup_object('AFC', None)
+        if afc is None:
+            return
+        name = 'extruder' if tool == 0 else 'extruder%d' % tool
+        lane = self._afc_lane(afc, name)
+        if lane is None or not lane.need_purge:
+            return
+        lane.need_purge = False
+        afc.save_vars()
+
     def cmd_extruder_rotation_calibrate(self, gcmd):
         cancel = 'Cancel|C5_EXTRUDER_ROTATION_CALIBRATE CANCEL=1|error'
         if gcmd.get_int('CANCEL', 0, minval=0, maxval=1):
@@ -3033,7 +3055,21 @@ class Creator5Toolchanger:
                 'busy': self.busy,
                 'build_plate_detected': self.build_plate_detected,
                 'dock_positions': [list(p) for p in self.docks],
-                'tool_measurements': [list(p) for p in self.measurements]}
+                'tool_measurements': [list(p) for p in self.measurements],
+                'need_purge': self._need_purge_flags()}
+
+    def _need_purge_flags(self):
+        # AFC saves each lane's need_purge to AFC.var but leaves it out of the
+        # lane's live status, so print start reads it here: one per tool.
+        afc = self._afc
+        flags = []
+        for tool in range(4):
+            lane = None
+            if afc is not None:
+                name = 'extruder' if tool == 0 else 'extruder%d' % tool
+                lane = self._afc_lane(afc, name)
+            flags.append(bool(getattr(lane, 'need_purge', False)))
+        return flags
 
 
 def load_config(config):
