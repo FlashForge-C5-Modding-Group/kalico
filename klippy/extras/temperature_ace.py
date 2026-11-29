@@ -279,6 +279,11 @@ class TemperatureACE:
         if (cache_time is None
             or self._stale_logged):
             return
+        # AFC_ACE_FLASH has the port: no readings is expected, keep the warning
+        # for a real dropout
+        flash = getattr(self._ace_unit, "_flash", None)
+        if getattr(flash, "proc", None) is not None:
+            return
         self._stale_logged = True
         error_str = f"ACE temperature data is stale (no update for over {ACE_STALE_AFTER:.0f}s)"
         self._log().error(f"temperature_ace: {error_str}")

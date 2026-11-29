@@ -38,6 +38,7 @@ from extras.AFC_ACE import (
     afcACE, ACEConnection, ACESerialError, ACETimeoutError, REQUEST_TIMEOUT,
     _ACE_CLAIMED_PORTS, _sysfs_usb_ttys, _usb_attr, debug_enabled,
 )
+from extras.AFC_ACE2_flash import ACE2Flash
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
@@ -1249,6 +1250,10 @@ class afcACE2(afcACE):
         # The unit turns the identify back on across a reset, so set it on every
         # connect and reconnect.
         self.printer.register_event_handler("afc_ace:connected", self._handle_ace_connected)
+        # AFC_ACE_FLASH: firmware from the ace_firmware folder, over this unit's port
+        self._flash = ACE2Flash(self)
+        self.gcode.register_mux_command('AFC_ACE_FLASH', "UNIT", self.name, self._flash.cmd,
+                                        desc=ACE2Flash.cmd_help)
 
     def _apply_feed_check(self) -> None:
         """
