@@ -21,6 +21,9 @@ import time
 from klippy.extras.latest_file_writer import LatestFileWriter
 from klippy.extras.bed_mesh import ZMesh
 
+DEFAULT_MACRO_VARIABLES = ('_OC_NOTOWER:armed', '_OC_NOTOWER:grams',
+                           '_OC_NOTOWER:temps', '_OC_NOTOWER:densities')
+
 class PowerLossRecovery:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -38,6 +41,15 @@ class PowerLossRecovery:
         # it off is undone. Declining the resume turns the heaters off.
         self.keep_bed_hot = config.getboolean('keep_bed_hot', True)
         self.bed_heater_name = config.get('bed_heater', 'heater_bed')
+        # Macro variables a resume needs back, as MACRO:VARIABLE: by default
+        # notower's, which the print start macro the resume doesn't rerun sets.
+        # Macros the config doesn't have are skipped.
+        self.macro_variables = []
+        for item in config.getlist('save_macro_variables', DEFAULT_MACRO_VARIABLES):
+            macro, sep, variable = item.strip().partition(':')
+            if not (macro and sep and variable):
+                raise config.error('save_macro_variables: use MACRO:VARIABLE, not %r' % item)
+            self.macro_variables.append((macro, variable))
         self._bed_target = None
         self._bed_timer = None
         self.pending = None
@@ -238,6 +250,7 @@ class PowerLossRecovery:
             'absolute_extrude': gm_status['absolute_extrude'],
             'heater_targets': heater_targets,
             'fan_speed': fan_speed,
+            'macro_variables': self._macro_variables(),
             'timestamp': time.time(),
         }
         self._write_state(state)
@@ -339,6 +352,7 @@ class PowerLossRecovery:
             'M221 S%.1f' % (state.get('extrude_factor', 1.) * 100.))
         fan_speed = state.get('fan_speed', 0.)
         self.gcode.run_script_from_command('M106 S%d' % round(fan_speed * 255))
+        self._restore_macro_variables(gcmd, state.get('macro_variables') or {})
         self.gcode.run_script_from_command('M23 %s' % filename)
         self._restore_print_stats(print_stats, state)
         self.gcode.run_script_from_command('M26 S%d' % file_position)
@@ -346,6 +360,32 @@ class PowerLossRecovery:
         self.gcode.run_script_from_command('M24')
         self._write_state({'in_progress': False})
         self.pending = None
+
+    def _macro_variables(self):
+        saved = {}
+        for macro, variable in self.macro_variables:
+            obj = self.printer.lookup_object('gcode_macro ' + macro, None)
+            if obj is None or variable not in obj.variables:
+                continue
+            value = obj.variables[variable]
+            try:
+                json.dumps(value)
+            except (TypeError, ValueError):
+                continue
+            saved['%s:%s' % (macro, variable)] = value
+        return saved
+
+    def _restore_macro_variables(self, gcmd, saved):
+        # As SET_GCODE_VARIABLE does it, without parsing the value again
+        for key, value in saved.items():
+            macro, _, variable = key.partition(':')
+            obj = self.printer.lookup_object('gcode_macro ' + macro, None)
+            if obj is None or variable not in obj.variables:
+                gcmd.respond_info('Could not restore %s' % key)
+                continue
+            variables = dict(obj.variables)
+            variables[variable] = value
+            obj.variables = variables
 
     def _restore_mesh(self, gcmd, mesh):
         bed_mesh = self.printer.lookup_object('bed_mesh', None)
