@@ -131,6 +131,7 @@ class Creator5Toolchanger:
     # Overridden from the config in __init__ (persist_babystep defaults on)
     persist_babystep = False
     _applied_z = None
+    _zoffset_writer = None
     # Purge wipe settings; saved values are loaded at klippy:ready
     purge_wipe_switch = None
     purge_wipe_corners = PURGE_WIPE_PAD   # (x1, y1, x2, y2), G-code X/Y
@@ -181,6 +182,12 @@ class Creator5Toolchanger:
             self.toolchange_count_path, 'c5_toolchanges')
         self.printer.register_event_handler(
             'klippy:disconnect', self.toolchange_count_writer.close)
+        # zoffset.json is written in the background: an fsync on the eMMC
+        # can block for seconds, too long during a print
+        self._zoffset_writer = LatestFileWriter(self.zoffset_json_path,
+                                                'c5_zoffset')
+        self.printer.register_event_handler(
+            'klippy:disconnect', self._zoffset_writer.close)
         self.print_z_baseline = [None] * 4
         self.print_z_corrections = [None] * 4
         self._button_objects = {}
@@ -321,6 +328,10 @@ class Creator5Toolchanger:
         # The bucket sweep must stop short of the usable X280 edge. This
         # limit applies only to purge/flow, not to the docks beyond X280.
         self.purge_max_x = config.getfloat('purge_max_x', 279., maxval=279.)
+        # Leave the bucket straight along -X this far (mm) before any other
+        # move: a diagonal straight from it can catch a docked toolhead.
+        self.purge_exit_x = config.getfloat('purge_exit_x', 5., minval=0.,
+                                            maxval=20.)
         self.cooldown_x = config.getfloat('cooldown_x', 266.5)
         self.cooldown_y = config.getfloat('cooldown_y', 13.8)
         self.cooldown_wipe_z = config.getfloat('cooldown_wipe_z', 1.8,
@@ -633,7 +644,9 @@ class Creator5Toolchanger:
 
     def _read_stock_json(self, path):
         with open(path, 'r') as source:
-            raw = source.read()
+            return self._parse_stock_json(source.read(), path)
+
+    def _parse_stock_json(self, raw, path):
         data, end = json.JSONDecoder().raw_decode(raw.lstrip())
         if not isinstance(data, dict):
             raise ValueError('%s must contain a JSON object' % path)
@@ -641,6 +654,27 @@ class Creator5Toolchanger:
         if suffix and not (suffix.startswith('/*') and suffix.endswith('*/')):
             raise ValueError('%s has unexpected trailing content' % path)
         return data, suffix
+
+    def _zoffset_file_writer(self):
+        # One background writer per path; tests change the path
+        writer = self._zoffset_writer
+        if writer is None or writer.path != self.zoffset_json_path:
+            if writer is not None:
+                writer.close()
+            writer = self._zoffset_writer = LatestFileWriter(
+                self.zoffset_json_path, 'c5_zoffset')
+        return writer
+
+    def _read_zoffset_text(self):
+        """zoffset.json as the next read of the file will show it: a save
+        still being written counts, the file may hold the older text."""
+        writer = self._zoffset_writer
+        if writer is not None and writer.path == self.zoffset_json_path:
+            text = writer.pending()
+            if text is not None:
+                return text
+        with open(self.zoffset_json_path, 'r') as source:
+            return source.read()
 
     def _load_extruder_json(self):
         if not os.path.isfile(self.extruder_json_path):
@@ -681,7 +715,8 @@ class Creator5Toolchanger:
             self.z_adjustments = adjustments
             return
         try:
-            data, suffix = self._read_stock_json(self.zoffset_json_path)
+            data, suffix = self._parse_stock_json(self._read_zoffset_text(),
+                                                  self.zoffset_json_path)
             for tool in range(4):
                 key = 'z_offset_t%d' % (tool + 1)
                 value = float(data.get(key, 0.))
@@ -720,33 +755,21 @@ class Creator5Toolchanger:
         if not os.path.isfile(self.zoffset_json_path):
             raise gcmd.error('Missing stock %s; refusing to create it'
                              % self.zoffset_json_path)
-        temp_path = None
         try:
-            data, suffix = self._read_stock_json(self.zoffset_json_path)
+            raw = self._read_zoffset_text()
+            data, suffix = self._parse_stock_json(raw, self.zoffset_json_path)
             data['z_offset_t%d' % (tool + 1)] = round(adjustment, 4)
-            directory = os.path.dirname(self.zoffset_json_path)
-            if backup:
-                shutil.copy2(self.zoffset_json_path,
-                             self.zoffset_json_path + '.bak-' + (
-                                 datetime.now().strftime(
-                                     '%Y%m%d-%H%M%S-%f')))
-            fd, temp_path = tempfile.mkstemp(prefix='.zoffset-',
-                                             suffix='.tmp', dir=directory)
-            os.chmod(temp_path, os.stat(self.zoffset_json_path).st_mode)
-            with os.fdopen(fd, 'w') as target:
-                json.dump(data, target, indent=3, sort_keys=True)
-                target.write('\n')
-                if suffix:
-                    target.write(suffix + '\n')
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(temp_path, self.zoffset_json_path)
-            temp_path = None
+            text = json.dumps(data, indent=3, sort_keys=True) + '\n'
+            if suffix:
+                text += suffix + '\n'
         except (OSError, ValueError, TypeError) as exc:
             raise gcmd.error('Could not save touchscreen Z offset: %s' % exc)
-        finally:
-            if temp_path is not None and os.path.exists(temp_path):
-                os.unlink(temp_path)
+        backup_item = None
+        if backup:
+            backup_item = (self.zoffset_json_path + '.bak-' + datetime.now()
+                           .strftime('%Y%m%d-%H%M%S-%f'), raw)
+        # Written off the reactor; a failed write is logged by the writer
+        self._zoffset_file_writer().submit(text, backup=backup_item)
         self.z_adjustments[tool] = adjustment
 
     def _printing(self):
@@ -1314,11 +1337,10 @@ class Creator5Toolchanger:
                        feed=self.offset_calibration_lift_speed * 60.)
             self._run('M400')
 
-    # The only two paths between the print area and the purge spot, both via
-    # prep_approach_x/y in G-code (tool offset) coordinates. fast: travel at
-    # clear_travel_speed, as tool changes do through the same area (pause).
-    # The short hop into the purge spot always stays slow.
-    def _move_to_prep_bucket(self, raise_z=True, fast=False):
+    # The trip from the print area into the purge spot, via
+    # prep_approach_x/y in G-code (tool offset) coordinates. feed: the
+    # faster trip notower and PAUSE ask for with SPEED=.
+    def _move_to_prep_bucket(self, feed=None, raise_z=True):
         # Travel inboard before entering the rear-right preparation area.
         if raise_z:
             self._raise_z()
@@ -1326,11 +1348,27 @@ class Creator5Toolchanger:
             # Already parked there (paused, or heating before this purge):
             # going out to prep_approach and back in is only a jerk.
             return
-        travel = self.clear_travel_speed * 60. if fast else 6000
-        self._move(x=self.prep_approach_x, feed=travel, machine=False)
-        self._move(y=self.prep_approach_y, feed=travel, machine=False)
+        self._move(x=self.prep_approach_x, feed=feed or 6000, machine=False)
+        self._move(y=self.prep_approach_y, feed=feed or 6000, machine=False)
         self._move(x=self.purge_x, y=self.purge_y,
-                   feed=3000, machine=False)
+                   feed=feed or 3000, machine=False)
+
+    def _leave_bucket(self):
+        # Only from the bucket corner, outboard of both approach coordinates;
+        # anywhere else this does nothing.
+        toolhead = self.printer.lookup_object('toolhead')
+        x, y = toolhead.get_position()[:2]
+        if (self.purge_exit_x > 0. and x > self.prep_approach_x + .001
+                and y > self.prep_approach_y + .001):
+            self._move(x=x - self.purge_exit_x, feed=3000)
+
+    def cmd_leave_purge_bucket(self, gcmd):
+        # Runs mid-print after a notower purge: no door or sensor checks.
+        toolhead = self.printer.lookup_object('toolhead')
+        homed = toolhead.get_status(
+            self.printer.get_reactor().monotonic()).get('homed_axes', '')
+        if 'x' in homed and 'y' in homed:
+            self._leave_bucket()
 
     def _at_purge_spot(self):
         # G-code position, the same coordinates the bucket moves use
@@ -1338,11 +1376,6 @@ class Creator5Toolchanger:
             'gcode_position']
         return (abs(pos[0] - self.purge_x) < .01
                 and abs(pos[1] - self.purge_y) < .01)
-
-    def _leave_prep_bucket(self, fast=False):
-        self._move(x=self.prep_approach_x, y=self.prep_approach_y,
-                   feed=self.clear_travel_speed * 60. if fast else 6000,
-                   machine=False)
 
     def _print_paused(self):
         # Paused with a part on the bed: Z must stay where the print left it.
@@ -1482,13 +1515,16 @@ class Creator5Toolchanger:
                     'away.' % (_mm(self.purge_x), _mm(self.purge_y),
                                _mm(PURGE_WIPE_PURGE_GAP)))
         # The whole trip: purge spot, the strokes, back to the purge spot,
-        # then out to the approach point like today's bucket trip. Moves are
+        # then out of the bucket like any other purge: purge_exit_x along X
+        # (C5_LEAVE_PURGE_BUCKET), then to the approach point. Moves are
         # straight lines, so with every point on the pad, every leg stays on
         # the pad or between the purge spot, the pad and the approach point.
         strokes = self._purge_wipe_strokes(corners, passes)
         spot = (self.purge_x, self.purge_y)
-        path = ([spot] + strokes
-                + [spot, (self.prep_approach_x, self.prep_approach_y)])
+        leave = ([(self.purge_x - self.purge_exit_x, self.purge_y)]
+                 if self.purge_exit_x > 0. else [])
+        path = ([spot] + strokes + [spot] + leave
+                + [(self.prep_approach_x, self.prep_approach_y)])
         for x, y in strokes:
             if not (low_x <= x <= high_x and low_y <= y <= high_y):
                 return 'Wipe stroke at X%s Y%s is off the pad.' % (_mm(x),
@@ -1644,7 +1680,10 @@ class Creator5Toolchanger:
                 self._move_to_prep_bucket()
                 self._purge_wipe(PURGE_WIPE_TRACE_SPEED, fan=False)
                 self._raise_z()
-                self._leave_prep_bucket()
+                # Out of the bucket like any other purge
+                self._leave_bucket()
+                self._move(x=self.prep_approach_x, y=self.prep_approach_y,
+                           feed=6000, machine=False)
             finally:
                 self._run('RESTORE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE')
         gcmd.respond_info('Tracing the wipe path slowly, no purge')
@@ -1732,6 +1771,7 @@ class Creator5Toolchanger:
         clear_feed = self.clear_travel_speed * 60.
         if self.persist_babystep and self._printing():
             self._persist_babystep(gcmd, tool)
+        self._leave_bucket()
         # Do not clear nozzle Z while a tool is physically mounted.  A
         # previously selected tool may have been left at zero by a slicer.
         origin_z = self.printer.lookup_object('gcode_move').get_status()[
@@ -1902,7 +1942,7 @@ class Creator5Toolchanger:
             self._move(x=self.approach_x,
                        feed=self.pickup_departure_speed * 60.)
 
-    def _with_motion(self, gcmd, operation, final_accel=None):
+    def _with_motion(self, gcmd, operation, final_accel=None, accel=None):
         toolhead = self.printer.lookup_object('toolhead')
         old_accel = toolhead.get_max_velocity()[1]
         old_mcr = toolhead.get_status(
@@ -1914,7 +1954,7 @@ class Creator5Toolchanger:
         completed = False
         try:
             self._run('G90')
-            self._run('SET_VELOCITY_LIMIT ACCEL=%.0f' % self.pickup_accel)
+            self._run('SET_VELOCITY_LIMIT ACCEL=%.0f' % (accel or self.pickup_accel))
             if self.pickup_minimum_cruise_ratio is not None and old_mcr is not None:
                 self._run('SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=%.3f'
                           % self.pickup_minimum_cruise_ratio)
@@ -2100,15 +2140,18 @@ class Creator5Toolchanger:
         return bool(extruder.tool_start_state)
 
     def cmd_runout_switch(self, gcmd):
-        """Continue a print paused by TOOL's runout on tool TO."""
+        """Continue a print stopped or paused by TOOL's runout on tool TO."""
         tool = gcmd.get_int('TOOL', minval=0, maxval=3)
         to = gcmd.get_int('TO', minval=0, maxval=3)
         temp = gcmd.get_float('TEMP', None, above=0.)
         if to == tool:
             raise gcmd.error('TO must be a different tool than TOOL')
         afc = self.printer.lookup_object('AFC')
-        if not afc.function.is_paused():
-            raise gcmd.error('The print is not paused')
+        # An infinite-spool runout only stops the print (send_pause_command);
+        # the operator's switch from the runout prompt comes while paused
+        if not (afc.function.is_paused()
+                or self.printer.lookup_object('pause_resume').pause_command_sent):
+            raise gcmd.error('The print is not stopped for a runout')
         source = 'extruder' if tool == 0 else 'extruder%d' % tool
         target = 'extruder' if to == 0 else 'extruder%d' % to
         lane = self._afc_lane(afc, source)
@@ -2371,6 +2414,7 @@ class Creator5Toolchanger:
 
     def _probe_fixture_z(self, gcmd, x, y, target=None):
         self._move(z=self.safe_z, feed=1200)
+        self._leave_bucket()
         self._move(x=x, y=y, feed=self.fixture_travel_speed * 60.)
         if target is None:
             target = self.z_probe_target
@@ -2898,30 +2942,17 @@ class Creator5Toolchanger:
             raise gcmd.error('No attached tool to move to the purge bucket')
         # Paused: stay at the paused height, the bed must not move.
         paused = self._print_paused()
+        # SPEED (mm/s) and ACCEL: the faster trip notower and PAUSE ask for
+        speed = gcmd.get_float('SPEED', None, above=0.)
+        accel = gcmd.get_float('ACCEL', None, above=0.)
 
         def move():
             if not paused:
                 self._raise_z()
             self._run('G90')
-            self._move_to_prep_bucket(raise_z=not paused, fast=paused)
-        self._with_motion(gcmd, move)
-
-    def cmd_leave_purge_bucket(self, gcmd):
-        # From the purge spot to prep_approach_x/y, at the current Z.
-        self._preflight(gcmd, axes='xy')
-        pos = self.printer.lookup_object('gcode_move').get_status()[
-            'gcode_position']
-        if (pos[0] > self.prep_approach_x + .001
-                and pos[1] < self.prep_approach_y - .001):
-            raise gcmd.error('Toolhead is beside the docks at X%.1f Y%.1f, '
-                             'not at the purge spot' % (pos[0], pos[1]))
-
-        paused = self._print_paused()
-
-        def move():
-            self._run('G90')
-            self._leave_prep_bucket(fast=paused)
-        self._with_motion(gcmd, move)
+            self._move_to_prep_bucket(speed * 60. if speed else None,
+                                      raise_z=not paused)
+        self._with_motion(gcmd, move, accel=accel)
 
     def _verify_purge_z(self, gcmd):
         # A paused print keeps the offset it was printing with. C5_AUTO_NOZZLE_Z
@@ -2964,7 +2995,7 @@ class Creator5Toolchanger:
                 self._raise_z()
             try:
                 self._run('G90')
-                self._move_to_prep_bucket(raise_z=move_z, fast=not move_z)
+                self._move_to_prep_bucket(raise_z=move_z)
                 if move_z:
                     self._move(z=self.purge_z, feed=600, machine=False)
                 self._run('M83')
@@ -3362,6 +3393,7 @@ class Creator5Toolchanger:
         try:
             self._run('G90')
             self._raise_z()
+            self._leave_bucket()
             self._move(x=self.prep_approach_x,
                        y=self.prep_approach_y, feed=6000, machine=False)
             self._move(y=self.cooldown_y, feed=6000, machine=False)

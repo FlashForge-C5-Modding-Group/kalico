@@ -98,7 +98,7 @@ class Creator5AfcSensorTest(unittest.TestCase):
         # stopped after the current line, then a fresh position saved
         self.assertEqual(calls, ['pause', 'save False'])
         source.gcode.run_script.assert_called_once_with(
-            'PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=0 TO=2')
+            'C5_FILAMENT_RUNOUT TOOL=0 TO=2')
         source.set_tool_unloaded.assert_called_once_with()
 
     def test_runout_without_backup_asks(self):
