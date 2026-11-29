@@ -2415,7 +2415,7 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
 
     setUp_board = Creator5OffsetTests.setUp
     TEST_PAD = dict(X1=263., Y1=251., X2=273., Y2=257.)
-    MOD_PAD = (265.5, 246., 267., 258.5)
+    MOD_PAD = (265.5, 246., 267., 258.)
 
     def setUp(self):
         self.setUp_board()
@@ -2460,7 +2460,7 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
 
     def test_switch_refuses_on_when_the_pad_fails_the_guard(self):
         # Tool offsets that push the mod pad's back edge past Y260
-        self.board.measurements[3][1] = 213.899 + 2.
+        self.board.measurements[3][1] = 213.899 + 2.5
         with self.assertRaisesRegex(RuntimeError, r'^Pad too far back: T3 '
                                     r'would reach Y260\.5, past Y260\.$'):
             self.board.purge_wipe_switch.cmd_set(GCmd(VALUE=1))
@@ -2495,7 +2495,7 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
         self.board.cmd_purge_wipe(command)
         self.assertEqual(command.message.splitlines(), [
             'Purge wipe: OFF',
-            'Pad: X265.5 Y246 to X267 Y258.5 (1.5 x 12.5 mm), wipes along Y',
+            'Pad: X265.5 Y246 to X267 Y258 (1.5 x 12 mm), wipes along Y',
             'Passes: 25, speed: 4500 mm/min',
             'Allowed area: X263-276, Y251 or more (Y246 or more within '
             'X264-267)'])
@@ -2559,7 +2559,7 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
                 self.assertEqual(self.board.purge_wipe_corners, self.MOD_PAD)
 
     def test_mod_pad_is_accepted(self):
-        for corners in (self.MOD_PAD, (267., 258.5, 265.5, 246.),
+        for corners in (self.MOD_PAD, (267., 258., 265.5, 246.),
                         (264., 246., 267., 257.), (264., 246., 266., 250.)):
             with self.subTest(corners=corners):
                 self.board.cmd_purge_wipe(GCmd(**dict(zip(
@@ -2572,7 +2572,7 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
                                     r'Keep both Y corners at 252 or more '
                                     r'\(247 or more within X264-267\)'):
             self.board.cmd_purge_wipe(GCmd(X1=265.5, Y1=246., X2=267.,
-                                           Y2=258.5))
+                                           Y2=258.))
 
     def test_pad_at_the_window_edges_is_accepted(self):
         # Y258.67 + T3's 1.33 = Y260, the limit; X263 is the left edge
@@ -2653,11 +2653,11 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
         self.assertEqual((lines[0], lines[-1]), (265.5, 267.))
         self.assertTrue(all(abs(b - a - 1. / 16.) < 1e-9
                             for a, b in zip(lines, lines[1:])))
-        # Edge to edge: Y246 to Y258.5, starting at the end away from the spot
-        self.assertEqual(strokes[:2], [(265.5, 246.), (265.5, 258.5)])
-        self.assertEqual(set(y for _, y in strokes), {246., 258.5})
+        # Edge to edge: Y246 to Y258, starting at the end away from the spot
+        self.assertEqual(strokes[:2], [(265.5, 246.), (265.5, 258.)])
+        self.assertEqual(set(y for _, y in strokes), {246., 258.})
         # Ends at the pad's corner nearest the purge spot
-        self.assertEqual(strokes[-2:], [(267., 246.), (267., 258.5)])
+        self.assertEqual(strokes[-2:], [(267., 246.), (267., 258.)])
 
     def test_saved_values_load_at_ready(self):
         self.saved.allVariables.update({
@@ -2687,7 +2687,7 @@ class Creator5PurgeWipeSettingsTests(unittest.TestCase):
                 'purge_wipe_min_x', 'purge_wipe_max_x', 'purge_wipe_min_y')
         status = self.board.get_status()
         self.assertEqual([status[k] for k in keys],
-                         [265.5, 246., 267., 258.5, 25, 4500., 263., 276.,
+                         [265.5, 246., 267., 258., 25, 4500., 263., 276.,
                           251.])
         self.board.cmd_purge_wipe(GCmd(**self.TEST_PAD))
         status = self.board.get_status()

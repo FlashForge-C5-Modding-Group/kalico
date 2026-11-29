@@ -50,8 +50,8 @@ PURGE_WIPE_STRIP_MAX_X = 267.
 PURGE_WIPE_STRIP_MIN_Y = 246.
 # The pad it ships with: that mod's pad as measured on a Creator 5, (x1, y1,
 # x2, y2) in G-code X/Y. Its 25 strokes (the mod does 24) cover the whole
-# pad: along Y from Y246 to Y258.5, stepping across from X265.5 to X267.
-PURGE_WIPE_PAD = (265.5, 246., 267., 258.5)
+# pad: along Y from Y246 to Y258, stepping across from X265.5 to X267.
+PURGE_WIPE_PAD = (265.5, 246., 267., 258.)
 # Smallest pad: its long side, its short side (the mod's pad is narrow), and
 # how far the pad stays from the purge spot so the purge strand misses it
 PURGE_WIPE_MIN_SIZE = 2.
