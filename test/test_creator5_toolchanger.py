@@ -123,6 +123,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._g28_passthrough = False
         self.board._offset_batch_active = False
         self.board.clog_switch = mock.Mock(enabled=True)
+        self.board.clog_confirm_ms = 0
         self.board.printer = mock.Mock()
         self.board.printer.lookup_object.return_value.get_status.return_value = {
             'homing_origin': (.1, .2, .3, 0.)}
@@ -390,6 +391,7 @@ class Creator5OffsetTests(unittest.TestCase):
         lane.name = 'extruder1'
         lane.extruder_obj.creator5_tool_index = 1
         lane.extruder_obj.tool_start_state = False
+        lane.extruder_obj.debounce_button_start.physical_state = False
         lane._is_normal_printing_state.return_value = True
         afc.lanes = {'extruder1': lane}
         lane.extruder_obj.name = 'extruder1'
