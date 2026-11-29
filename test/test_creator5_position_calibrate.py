@@ -7,11 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 
-MODULE_PATH = (Path(__file__).resolve().parents[1] / 'klippy' / 'extras'
-               / 'creator5_toolchanger.py')
-SPEC = importlib.util.spec_from_file_location('creator5_position', MODULE_PATH)
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+MODULE = importlib.import_module('klippy.extras.creator5_toolchanger')
 
 
 class GCmd:

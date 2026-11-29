@@ -25,10 +25,7 @@ with mock.patch.dict(sys.modules, {
     sensor_spec.loader.exec_module(filament_motion_sensor)
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / 'klippy' / 'extras' / 'creator5_toolchanger.py'
-SPEC = importlib.util.spec_from_file_location('creator5_toolchanger', MODULE_PATH)
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+MODULE = importlib.import_module('klippy.extras.creator5_toolchanger')
 
 
 class GCmd:
@@ -103,6 +100,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.dock_retry_speed = 40.
         self.board.pickup_grab_retries = 2
         self.board.pickup_mount_timeout_ms = 1000
+        self.board.dock_rehome = False
+        self.board.clog_confirm_ms = 0
         self.board.pullback_slow_distance = 20.
         self.board.pickup_departure_speed = 80.
         self.board.clear_travel_speed = 600.
@@ -419,6 +418,7 @@ class Creator5OffsetTests(unittest.TestCase):
         lane.name = 'extruder1'
         lane.extruder_obj.creator5_tool_index = 1
         lane.extruder_obj.tool_start_state = False
+        lane.extruder_obj.debounce_button_start.physical_state = False
         lane._is_normal_printing_state.return_value = True
         afc.lanes = {'extruder1': lane}
         lane.extruder_obj.name = 'extruder1'

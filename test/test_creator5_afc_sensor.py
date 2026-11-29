@@ -508,7 +508,8 @@ class Creator5AfcSensorTest(unittest.TestCase):
         lane = mock.Mock(extruder_obj=types.SimpleNamespace(
             creator5_tool_index=0))
         afc = types.SimpleNamespace(position_saved=False, in_toolchange=False,
-                                    afcDeltaTime=mock.Mock())
+                                    afcDeltaTime=mock.Mock(),
+                                    _creator5_multiplex_swap_needed=lambda lane: False)
         afc.save_pos = mock.Mock(side_effect=lambda: setattr(
             afc, 'position_saved', True))
         afc.restore_pos = mock.Mock()
