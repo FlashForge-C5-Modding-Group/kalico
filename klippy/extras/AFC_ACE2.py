@@ -1146,9 +1146,9 @@ class ACE2Connection(ACEConnection):
 
     def enable_rfid(self) -> None:
         """
-        Nothing to turn on: the ACE 2 has no firmware tag reader (AFC_ACE2_rfid
-        reads tags host-side). Its per-slot "RFID enable" is the factory
-        identify, see set_identify.
+        Nothing to turn on: the firmware reads a slot's tag as filament goes in,
+        identify on or off. Its per-slot "RFID enable" is the factory identify,
+        see set_identify.
         """
 
     def set_identify(self, enable: bool) -> None:
@@ -1172,10 +1172,10 @@ class afcACE2(afcACE):
     # it does not advance it to the hub. Defer to prep_post_load's dist_hub feed
     # so the lane actually stages to the hub after a fresh insert settles.
     _preloads_to_hub_on_insert = False
-    # The ACE 2 reads tags host-side over the MFRC522 passthrough
-    # (AFC_ACE2_rfid), not through the firmware's get_filament_info, so it must
-    # not do the V1 firmware inventory sweep at startup prep.
-    _uses_firmware_rfid = False
+    # The firmware reads the tag as filament goes in (Anycubic tags on stock;
+    # OpenCubic adds Bambu, Elegoo, TigerTag, OpenSpool and more), even with the
+    # factory identify off, and reports it through get_filament_info.
+    _uses_firmware_rfid = True
     _DEFAULT_MAX_DRYER_C = 70.0
     _has_humidity_sensor = True
 

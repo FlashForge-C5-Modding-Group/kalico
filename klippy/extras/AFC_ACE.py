@@ -26,6 +26,7 @@ import logging
 import logging.handlers
 import os
 import queue
+import re
 import struct
 import threading
 import time
@@ -56,9 +57,102 @@ try: from extras.AFC_unit import afcUnit
 except:
     error_str = ERROR_STR.format(import_lib="AFC_unit", trace=traceback.format_exc())
     raise error(error_str)
-# Uncomment below for real RFID integration
-apply_filament_defaults = None
-rgb_array_to_hex = None
+# The firmware reports every tag in Anycubic's format (version 101), OpenCubic's
+# decodes of other makers' tags included, with no brand: tell brands apart by
+# SKU. Bambu Lab's is its material-colour code (A00-W01), Anycubic's AHPLSL-107.
+_BRAND_SKUS = (
+    ("Bambu Lab", re.compile(r"^[A-Z]\d{2}-[A-Z]\d{2}$")),
+    ("Anycubic", re.compile(r"^AH[A-Z0-9]+-\d+$")),
+)
+# A tag temperature outside these is a decode error (OpenCubic reports 850-500C
+# for Bambu PLA), not something to heat to.
+TAG_NOZZLE_RANGE = (150, 350)
+TAG_BED_RANGE = (0, 130)
+
+
+def rgb_array_to_hex(rgb: Any) -> str:
+    """
+    Tag colour [r, g, b] as AFC's '#rrggbb'.
+
+    :param rgb: colour list from the firmware's tag read
+    :return str: '#rrggbb', or '' when it isn't a colour
+    """
+    try:
+        r, g, b = (max(0, min(255, int(v))) for v in list(rgb)[:3])
+    except (TypeError, ValueError):
+        return ""
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def tag_brand(slot_info: Dict[str, Any]) -> str:
+    """
+    The brand of a tag the firmware read: its own brand field when it sends
+    one, else the maker its SKU format belongs to, else ''.
+
+    :param slot_info: slot inventory (see _store_slot_rfid)
+    :return str: brand name or ''
+    """
+    brand = (slot_info.get("brand") or "").strip()
+    if brand:
+        return brand
+    sku = (slot_info.get("sku") or "").strip()
+    for name, pattern in _BRAND_SKUS:
+        if pattern.match(sku):
+            return name
+    return ""
+
+
+def _tag_temp(slot_info: Dict[str, Any], key: str, limits: Tuple[int, int]) -> Optional[int]:
+    """
+    A tag temperature AFC can use: within limits and from a min <= max range.
+
+    :param slot_info: slot inventory (see _store_slot_rfid)
+    :param key: 'extruder_temp' or 'bed_temp'
+    :param limits: (lowest, highest) accepted
+    :return Optional[int]: the temperature, or None
+    """
+    value = slot_info.get(key)
+    low, high = slot_info.get(key + "_min"), slot_info.get(key + "_max")
+    if not value or (low and high and low > high):
+        return None
+    return value if limits[0] <= value <= limits[1] else None
+
+
+def apply_filament_defaults(lane: Any, slot_info: Dict[str, Any],
+                            color_converter: Callable[[Any], str] = rgb_array_to_hex,
+                            afc_defaults: Optional[Dict[str, Any]] = None) -> bool:
+    """
+    Apply a recognized tag (rfid 2) to its lane: material, colour, nozzle and
+    bed temperature and brand. Without one the lane is left as it is.
+
+    :param lane: lane the slot feeds
+    :param slot_info: slot inventory (see _store_slot_rfid)
+    :param color_converter: tag colour to '#rrggbb'
+    :param afc_defaults: unused; tag-less lanes keep AFC's own defaults
+    :return bool: True when a tag was applied
+    """
+    if not slot_info or slot_info.get("rfid") != 2:
+        return False
+    material = (slot_info.get("material") or "").strip()
+    if material:
+        lane.material = material
+    # A recognized tag's [0, 0, 0] is a black spool, not "no colour"
+    color = color_converter(slot_info.get("color"))
+    if color:
+        lane.color = color
+    extruder_temp = _tag_temp(slot_info, "extruder_temp", TAG_NOZZLE_RANGE)
+    if extruder_temp:
+        lane.extruder_temp = extruder_temp
+    bed_temp = _tag_temp(slot_info, "bed_temp", TAG_BED_RANGE)
+    if bed_temp:
+        lane.bed_temp = bed_temp
+    brand = tag_brand(slot_info)
+    if brand:
+        lane.spool_vendor = brand
+    send = getattr(lane, "send_lane_data", None)
+    if callable(send):
+        send()
+    return True
 
 MODE_COMBINED = "combined"
 MODE_DIRECT = "direct"
@@ -1397,11 +1491,9 @@ class afcACE(afcUnit):
         staged_spool_id = getattr(lane, '_afc_staged_spool_id', None)
         lane._afc_staged_spool_id = None
         self.afc.spool.clear_values(lane)
-        # V1 ACE identifies the spool through the firmware here; the ACE 2 reads
-        # the tag host-side (AFC_ACE2_rfid) on the post_insert event instead.
+        # The firmware reads the tag as the filament goes in: apply it now.
         if self._uses_firmware_rfid:
-            self._refresh_slot_inventory(slot)
-            slot_info = self._slot_inventory[slot]
+            slot_info = self._read_slot_tag(slot)
             if apply_filament_defaults is not None:
                 self.afc.spool._set_values(lane)
                 apply_filament_defaults(
@@ -1411,6 +1503,10 @@ class afcACE(afcUnit):
                         "default_material_type": self.afc.default_material_type,
                         "default_color": getattr(self.afc, "default_color", None),
                     })
+            # The tag often passes the reader only once the preload turns the
+            # spool: keep asking for a while if it wasn't there yet.
+            if slot_info.get("rfid") != 2:
+                self._watch_slot_tag(lane, slot)
             # V1 ACE does not create/match Spoolman: SKUs aren't unique and the
             # reader has no per-tag UID, so only the tag values are applied.
 
@@ -1438,6 +1534,43 @@ class afcACE(afcUnit):
             self.logger.error(
                 f"ACE on_filament_insert: post_insert event error for {lane.name}: {e}")
         super().on_filament_insert(lane)
+
+    #: After an insert without a tag read, how long and how often to ask again.
+    TAG_WATCH_S = 60.0
+    TAG_WATCH_INTERVAL_S = 2.0
+
+    def _watch_slot_tag(self, lane: AFCLane, slot: int) -> None:
+        """
+        Ask the firmware for a just-inserted slot's tag until it reads one,
+        the spool comes out again or TAG_WATCH_S passes, then apply it. A new
+        insert replaces a running watch.
+
+        :param lane: lane the slot feeds
+        :param slot: 0-based ACE slot index
+        """
+        token = object()
+        lane._afc_tag_watch = token
+        deadline = self.reactor.monotonic() + self.TAG_WATCH_S
+
+        def watch(eventtime: float) -> None:
+            while self.reactor.monotonic() < deadline:
+                self.reactor.pause(self.reactor.monotonic() + self.TAG_WATCH_INTERVAL_S)
+                if (getattr(lane, '_afc_tag_watch', None) is not token
+                    or not lane.prep_state):
+                    return
+                self._refresh_slot_inventory(slot)
+                inv = self._slot_inventory[slot]
+                if (inv.get("rfid") != 2
+                    or self._shared_rfid_ambiguous(slot)):
+                    continue
+                apply_filament_defaults(lane, inv)
+                self.afc.save_vars()
+                self.logger.info(f"ACE {self.name}: {lane.name} tag read after insert: "
+                                 f"{lane.spool_vendor or '?'} {lane.material or '?'} "
+                                 f"{lane.color or ''}")
+                return
+
+        self.reactor.register_callback(watch)
 
     def on_filament_remove(self, lane: AFCLane) -> None:
         """
@@ -3413,24 +3546,36 @@ class afcACE(afcUnit):
             lines.append("  (no raw field map, V1 ACE Pro or empty read)")
         gcmd.respond_info("\n".join(lines))
 
-    #: How long a V1 rescan waits for the firmware to finish recognizing a tag.
+    def _read_slot_tag(self, slot: int) -> Dict[str, Any]:
+        """
+        Read a slot's tag from the firmware into the inventory, giving it up to
+        RESCAN_RECOGNIZE_S to finish while it reports rfid 3 ("recognizing").
+
+        :param slot: 0-based ACE slot index
+        :return dict: the slot's inventory after the read
+        """
+        deadline = self.reactor.monotonic() + self.RESCAN_RECOGNIZE_S
+        while True:
+            self._refresh_slot_inventory(slot)
+            inv = self._slot_inventory[slot]
+            if (inv.get("rfid") != 3
+                or self.reactor.monotonic() >= deadline):
+                return inv
+            self.reactor.pause(self.reactor.monotonic() + 0.5)
+
+    #: How long a tag read waits for the firmware to finish recognizing a tag.
     RESCAN_RECOGNIZE_S = 5.0
     cmd_AFC_ACE_RFID_RESCAN_help = (
-        "Read a lane's spool tag again and apply it to the lane (ACE 2: turns the "
-        "spool past the reader; V1: asks the firmware)")
+        "Read a lane's spool tag again from the ACE firmware and apply it to the lane")
     def cmd_AFC_ACE_RFID_RESCAN(self, gcmd: GCodeCommand) -> None:
         """
         Read a lane's spool tag again and apply it to the lane.
 
-        ACE 2: the host drives the MFRC522 reader, so [AFC_ACE2_rfid] winds the
-        filament back, feeds it past the reader, winds back to where the tag
-        went past, reads it at rest and feeds the lane back where it was.
-        Needs the lane staged and not in the toolhead, and no print running.
-
-        V1 ACE: the firmware owns the reader and the host cannot poll it, so
-        nothing moves: the slot's tag is asked of the firmware
-        (get_filament_info) and, when recognized, replaces the lane's material,
-        color and temperatures. Allowed on the lane in the toolhead.
+        The firmware owns the reader, so nothing moves: the slot's tag is asked
+        of the firmware (get_filament_info) and, when recognized, replaces the
+        lane's material, color, temperatures and brand. Allowed on the lane in
+        the toolhead. A unit without a firmware tag reader hands this to
+        [AFC_ACE2_rfid] instead.
 
         Usage
         -------
@@ -3464,15 +3609,7 @@ class afcACE(afcUnit):
         if not 0 <= slot < self.SLOTS_PER_UNIT:
             error_str = f"{lane_name} has no ACE slot"
             raise gcmd.error(error_str)
-        # rfid 3 is "recognizing": give the firmware a moment to finish.
-        deadline = self.reactor.monotonic() + self.RESCAN_RECOGNIZE_S
-        while True:
-            self._refresh_slot_inventory(slot)
-            inv = self._slot_inventory[slot]
-            if (inv.get("rfid") != 3
-                or self.reactor.monotonic() >= deadline):
-                break
-            self.reactor.pause(self.reactor.monotonic() + 0.5)
+        inv = self._read_slot_tag(slot)
         if inv.get("rfid") != 2:
             rfid_code = inv.get("rfid")
             state_names = {0: "no tag found", 1: "tag not recognized", 3: "still recognizing"}
@@ -3489,7 +3626,7 @@ class afcACE(afcUnit):
             apply_filament_defaults(lane, inv, color_converter=rgb_array_to_hex)
         self.afc.save_vars()
         gcmd.respond_info(f"ACE {self.name}: read {lane_name}'s tag: "
-                          f"{inv.get('brand') or ''} {lane.material or '?'} " f"{lane.color or ''}"
+                          f"{lane.spool_vendor or ''} {lane.material or '?'} " f"{lane.color or ''}"
                           .replace("  ", " "))
 
     @staticmethod
@@ -5093,9 +5230,8 @@ class afcACE(afcUnit):
         """
         Pull RFID/NFC filament data from ACE hardware into slot cache.
 
-        V1 ACE only. The ACE 2 reads tags host-side over the MFRC522
-        passthrough (AFC_ACE2_rfid), so it skips the firmware get_filament_info
-        sweep entirely (_uses_firmware_rfid is False).
+        Skipped by a unit whose firmware doesn't read tags
+        (_uses_firmware_rfid False).
         """
         if not self._uses_firmware_rfid:
             return
@@ -5260,8 +5396,7 @@ class afcACE(afcUnit):
                     lane.loaded_to_hub = False
                     self._set_hub_state(lane, False)
 
-                # Only the V1 firmware read fills the inventory with tag values;
-                # the ACE 2 identifies its spools through AFC_ACE2_rfid.
+                # Only a firmware tag read fills the inventory with tag values.
                 if not self._uses_firmware_rfid:
                     continue
 
