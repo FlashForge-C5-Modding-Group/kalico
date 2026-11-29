@@ -4,6 +4,8 @@ import os
 import tempfile
 import sys
 import types
+import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -74,6 +76,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.toolchange_count_writer = MODULE.LatestFileWriter(
             self.board.toolchange_count_path, 'test_toolchanges')
         self.addCleanup(self.board.toolchange_count_writer.close)
+        self.addCleanup(lambda: self.board._zoffset_writer
+                        and self.board._zoffset_writer.close())
         self.board.toolchange_counts = [0] * 4
         self.board.measurements = [[15., 215., 1.] for _ in range(4)]
         self.board.docks = [[298., 50. + i * 50.] for i in range(4)]
@@ -113,6 +117,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.safe_z = 10.
         self.board.purge_x = 276.5
         self.board.purge_y = 257.
+        self.board.purge_exit_x = 5.
         self.board.prep_approach_x = 250.
         self.board.prep_approach_y = 250.
         self.board.purge_z = 8.
@@ -124,6 +129,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._g28_passthrough = False
         self.board._offset_batch_active = False
         self.board.clog_switch = mock.Mock(enabled=True)
+        self.board.clog_confirm_ms = 0
         self.board.printer = mock.Mock()
         self.board.printer.lookup_object.return_value.get_status.return_value = {
             'homing_origin': (.1, .2, .3, 0.)}
@@ -155,6 +161,19 @@ class Creator5OffsetTests(unittest.TestCase):
             afc.tools[physical] = extruder
             afc.lanes[alias] = lane
         return afc
+
+    def test_leaving_the_bucket_goes_straight_out_along_x_first(self):
+        self.board._move = mock.Mock()
+        toolhead = self.board.printer.lookup_object.return_value
+        toolhead.get_position.return_value = [277.5, 257., 10., 0.]
+        self.board._leave_bucket()
+        self.board._move.assert_called_once_with(x=272.5, feed=3000)
+        self.board._move.reset_mock()
+        # beside a dock, or anywhere else, it stays put
+        for position in ([298., 207., 10., 0.], [150., 257., 10., 0.]):
+            toolhead.get_position.return_value = position
+            self.board._leave_bucket()
+        self.board._move.assert_not_called()
 
     def test_wheel_clog_resolves_numbered_and_legacy_t0_lanes(self):
         for alias in ('extruder0', 'extruder'):
@@ -378,6 +397,7 @@ class Creator5OffsetTests(unittest.TestCase):
         lane.name = 'extruder1'
         lane.extruder_obj.creator5_tool_index = 1
         lane.extruder_obj.tool_start_state = False
+        lane.extruder_obj.debounce_button_start.physical_state = False
         lane._is_normal_printing_state.return_value = True
         afc.lanes = {'extruder1': lane}
         lane.extruder_obj.name = 'extruder1'
@@ -1123,7 +1143,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.printer.lookup_object.return_value.get_status.return_value = {
             'homing_origin': (0., 0., 2.45, 0.)}
         self.board.cmd_save_touchscreen_z_offset(GCmd())
-        data, suffix = self.board._read_stock_json(zpath)
+        data, suffix = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.25)
         self.assertEqual(suffix, '/* stock comment */')
         self.assertAlmostEqual(self.board.z_adjustments[1], 0.25)
@@ -1146,6 +1166,11 @@ class Creator5OffsetTests(unittest.TestCase):
             'SET_GCODE_OFFSET Z=2.8500 MOVE=1 MOVE_SPEED=100')
         self.assertAlmostEqual(self.board.print_z_baseline[1], 2.8)
 
+    def _saved(self, zpath):
+        """zoffset.json once the background writer has written it."""
+        self.board._zoffset_file_writer().flush()
+        return self.board._read_stock_json(zpath)
+
     def _babystep_fixture(self, origin_after):
         zpath = os.path.join(self.temp.name, 'zoffset.json')
         with open(zpath, 'w') as target:
@@ -1166,7 +1191,7 @@ class Creator5OffsetTests(unittest.TestCase):
     def test_babystep_is_kept_for_later_prints(self):
         zpath = self._babystep_fixture(2.80)          # baby stepped -0.05
         self.board.cmd_save_babystep(GCmd())
-        data, suffix = self.board._read_stock_json(zpath)
+        data, suffix = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.0)
         self.assertAlmostEqual(self.board.z_adjustments[1], 0.0)
         self.assertEqual(suffix, '/* stock comment */')
@@ -1183,7 +1208,7 @@ class Creator5OffsetTests(unittest.TestCase):
         gcmd = GCmd(Z_ADJUST=-0.02)
         self.board.cmd_set_gcode_offset(gcmd)
         self.board.prev_set_gcode_offset.assert_called_once_with(gcmd)
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.03)
         self.assertEqual(list(Path(self.temp.name).glob(
             'zoffset.json.bak-*')), [])
@@ -1191,7 +1216,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.printer.lookup_object.return_value.get_status.return_value = {
             'homing_origin': (0., 0., 2.9, 0.)}
         self.board.cmd_set_gcode_offset(GCmd(Z=2.9))
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.03)
 
     def test_babystep_saved_after_a_restart_with_the_tool_on(self):
@@ -1203,7 +1228,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.attached_tool_from_pins = lambda: 1
         self.board.prev_set_gcode_offset = mock.Mock()
         self.board.cmd_set_gcode_offset(GCmd(Z_ADJUST=-0.02))
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.03)
 
     def test_babystep_is_not_counted_again_at_dock_or_save(self):
@@ -1213,7 +1238,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.prev_set_gcode_offset = mock.Mock()
         self.board.cmd_set_gcode_offset(GCmd(Z_ADJUST=-0.02))
         self.board.cmd_save_babystep(GCmd())
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.03)
 
     def test_babystep_keeps_a_value_written_by_something_else(self):
@@ -1225,7 +1250,7 @@ class Creator5OffsetTests(unittest.TestCase):
         with open(zpath, 'w') as target:
             target.write('{"z_offset_t2": 0.10}\n/* stock comment */\n')
         self.board.cmd_set_gcode_offset(GCmd(Z_ADJUST=-0.02))
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.08)
 
     def test_pickup_applies_what_zoffset_json_says_now(self):
@@ -1259,13 +1284,13 @@ class Creator5OffsetTests(unittest.TestCase):
         # T1 attached: only T1's value (z_offset_t2) changes
         self.board.attached_tool_from_pins = lambda: 1
         self.board.cmd_set_gcode_offset(GCmd(Z_ADJUST=-0.02))
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertEqual([round(data['z_offset_t%d' % n], 4) for n in range(1, 5)],
                          [0.01, 0.03, -0.02, 0.04])
         # then T3 attached: only T3's value (z_offset_t4) changes
         self.board.attached_tool_from_pins = lambda: 3
         self.board.cmd_set_gcode_offset(GCmd(Z_ADJUST=0.01))
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertEqual([round(data['z_offset_t%d' % n], 4) for n in range(1, 5)],
                          [0.01, 0.03, -0.02, 0.05])
         # and each pickup applies its own nozzle's value
@@ -1286,7 +1311,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.assertIn('T1: +0.0500 mm', gcmd.messages[0])
         self.board._run.reset_mock()
         self.board.cmd_clear_babystep(GCmd(T='1'))
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.)
         self.board._run.assert_called_once_with(
             'SET_GCODE_OFFSET Z=2.8000 MOVE=0')
@@ -1299,7 +1324,7 @@ class Creator5OffsetTests(unittest.TestCase):
         zpath = self._babystep_fixture(1.2)           # -1.65 mm
         gcmd = GCmd()
         self.board.cmd_save_babystep(gcmd)
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.05)
         self.assertIn('not saved', gcmd.messages[0])
 
@@ -1307,10 +1332,10 @@ class Creator5OffsetTests(unittest.TestCase):
         zpath = self._babystep_fixture(2.90)
         self.board.persist_babystep = False
         self.board.cmd_save_babystep(GCmd())
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.05)
         self.board.cmd_save_babystep(GCmd(FORCE=1))
-        data, _ = self.board._read_stock_json(zpath)
+        data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], 0.10)
 
     def test_factory_print_temperature_bed_and_layer_z_compensation(self):
@@ -1868,8 +1893,10 @@ class Creator5OffsetTests(unittest.TestCase):
         heater = mock.Mock()
         heater.get_status.side_effect = [
             {'temperature': 220.}, {'temperature': 121.}]
+        toolhead = mock.Mock()
+        toolhead.get_position.return_value = [277.5, 257., 10., 0.]
         self.board.printer.lookup_object.side_effect = (
-            lambda name: {'extruder1': heater}[name])
+            lambda name: {'extruder1': heater, 'toolhead': toolhead}[name])
         reactor = self.board.printer.get_reactor.return_value
         reactor.monotonic.side_effect = [0., 1., 2.]
         self.board.cmd_cool_for_dock(GCmd(HOTEND=220.))
@@ -1880,7 +1907,9 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._run.assert_any_call('SET_FAN_SPEED FAN=fanM106 SPEED=0')
         self.board.cmd_verify_nozzle_z.assert_called_once()
         self.board._raise_z.assert_called_once()
+        # Straight out of the bucket along X before the inboard waypoint
         self.assertEqual(self.board._move.call_args_list, [
+            mock.call(x=272.5, feed=3000),
             mock.call(x=250., y=250., feed=6000, machine=False),
             mock.call(y=13.8, feed=6000, machine=False),
             mock.call(x=266.5, feed=3000, machine=False),
@@ -1900,8 +1929,10 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.cooldown_fan_speed = .6
         heater = mock.Mock()
         heater.get_status.return_value = {'temperature': 220.}
+        toolhead = mock.Mock()
+        toolhead.get_position.return_value = [277.5, 257., 10., 0.]
         self.board.printer.lookup_object.side_effect = (
-            lambda name: {'extruder1': heater}[name])
+            lambda name: {'extruder1': heater, 'toolhead': toolhead}[name])
         reactor = self.board.printer.get_reactor.return_value
         reactor.monotonic.side_effect = [0., 181.]
         with self.assertRaisesRegex(RuntimeError, 'did not cool'):
@@ -2256,6 +2287,55 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._offset_wizard_step(GCmd(), 'plate', '2')
         self.board._move.assert_not_called()
 
+    def test_purge_bucket_trip_takes_speed_and_accel(self):
+        self.board.prep_approach_x = self.board.prep_approach_y = 250.
+        self.board.purge_x, self.board.purge_y = 276.5, 257.
+        self.board._preflight = lambda command: ([], [], 1)
+        self.board._raise_z = mock.Mock()
+        self.board._run = mock.Mock()
+        stats = mock.Mock()
+        stats.get_status.return_value = {'state': 'printing'}
+        gcode_move = mock.Mock()
+        gcode_move.get_status.return_value = {
+            'gcode_position': [120., 80., 1.4, 0.]}
+        objects = {'print_stats': stats, 'gcode_move': gcode_move}
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: objects.get(name, default))
+        for params, feeds, accel in (
+                ({}, [6000, 6000, 3000], None),
+                ({'SPEED': 300., 'ACCEL': 20000.}, [18000.] * 3, 20000.)):
+            with self.subTest(params=params):
+                self.board._move = mock.Mock()
+                motion = mock.Mock(
+                    side_effect=lambda command, operation, **kw: operation())
+                self.board._with_motion = motion
+                self.board.cmd_move_to_purge_bucket(GCmd(**params))
+                self.assertEqual([c.kwargs['feed'] for c in
+                                  self.board._move.call_args_list], feeds)
+                self.assertEqual(motion.call_args.kwargs['accel'], accel)
+
+    def test_babystep_save_does_not_wait_for_a_slow_disk(self):
+        # A Z_ADJUST in a tool change must not block on fsync, and a second
+        # one must build on the first while that is still being written
+        zpath = self._babystep_fixture(2.83)
+        self.board.busy = False
+        self.board.attached_tool_from_pins = lambda: 1
+        self.board.prev_set_gcode_offset = mock.Mock()
+        release = threading.Event()
+        real_fsync = os.fsync
+        def slow_fsync(fd):
+            release.wait(5.)
+            real_fsync(fd)
+        with mock.patch.object(os, 'fsync', slow_fsync):
+            start = time.monotonic()
+            self.board.cmd_set_gcode_offset(GCmd(Z_ADJUST=-0.07))
+            self.board.cmd_set_gcode_offset(GCmd(Z_ADJUST=0.01))
+            self.assertLess(time.monotonic() - start, 1.)
+            self.assertAlmostEqual(self.board.z_adjustments[1], -0.01)
+            release.set()
+            data, _ = self._saved(zpath)
+        self.assertAlmostEqual(data['z_offset_t2'], -0.01)
+
 
 class Creator5PausedPurgeTests(unittest.TestCase):
     """While a print is paused nothing may move Z: the part is on the bed."""
@@ -2274,12 +2354,14 @@ class Creator5PausedPurgeTests(unittest.TestCase):
             'gcode_position': list(position) + [0.]}
         toolhead = mock.Mock()
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.return_value = list(position) + [0.]
         objects = {'print_stats': stats, 'extruder1': heater,
                    'gcode_move': gcode_move, 'toolhead': toolhead}
         board.printer.lookup_object.side_effect = (
             lambda name, default=None: objects.get(name, default))
         board._preflight = mock.Mock(return_value=([], [], 1))
-        board._with_motion = lambda gcmd, operation: operation()
+        board._with_motion = mock.Mock(
+            side_effect=lambda gcmd, operation, **kw: operation())
         board.cmd_verify_nozzle_z = mock.Mock()
         board._raise_z = mock.Mock()
         board._run = mock.Mock()
@@ -2292,10 +2374,9 @@ class Creator5PausedPurgeTests(unittest.TestCase):
         return [c.args[0] for c in self.board._run.call_args_list
                 if c.args[0].startswith('G1')]
 
-    # Paused trips run at clear_travel_speed (600 mm/s), like tool changes,
-    # except the short hop into the purge spot
-    FAST_TO_BUCKET = ['G1 X250.0000 F36000', 'G1 Y250.0000 F36000',
-                      'G1 X276.5000 Y257.0000 F3000']
+    # PAUSE asks for notower's faster trip: SPEED=300 (mm/s) ACCEL=20000
+    FAST_TO_BUCKET = ['G1 X250.0000 F18000', 'G1 Y250.0000 F18000',
+                      'G1 X276.5000 Y257.0000 F18000']
     SLOW_TO_BUCKET = ['G1 X250.0000 F6000', 'G1 Y250.0000 F6000',
                       'G1 X276.5000 Y257.0000 F3000']
 
@@ -2303,7 +2384,7 @@ class Creator5PausedPurgeTests(unittest.TestCase):
         board = self._fixture('paused', position=(120., 80., 1.4))
         board.cmd_purge(GCmd(LENGTH=20.))
         moves = self._moves()
-        self.assertEqual(moves[:3], self.FAST_TO_BUCKET)
+        self.assertEqual(moves[:3], self.SLOW_TO_BUCKET)
         self.assertFalse([m for m in moves if 'Z' in m])
         board._raise_z.assert_not_called()
         # The paused print keeps its Z offset: no auto nozzle Z
@@ -2323,9 +2404,10 @@ class Creator5PausedPurgeTests(unittest.TestCase):
 
     def test_paused_move_to_purge_bucket_never_moves_z(self):
         board = self._fixture('paused', position=(120., 80., 1.4))
-        board.cmd_move_to_purge_bucket(GCmd())
+        board.cmd_move_to_purge_bucket(GCmd(SPEED=300., ACCEL=20000.))
         board._raise_z.assert_not_called()
         self.assertEqual(self._moves(), self.FAST_TO_BUCKET)
+        self.assertEqual(board._with_motion.call_args.kwargs['accel'], 20000.)
 
     def test_idle_move_to_purge_bucket_still_lifts(self):
         board = self._fixture('standby', position=(120., 80., 1.4))
@@ -2364,24 +2446,16 @@ class Creator5PausedPurgeTests(unittest.TestCase):
     def test_near_but_not_at_the_purge_spot_takes_the_full_path(self):
         board = self._fixture('paused', position=(276., 257., 1.4))
         board.cmd_purge(GCmd(LENGTH=20.))
-        self.assertEqual(self._moves()[:3], self.FAST_TO_BUCKET)
+        self.assertEqual(self._moves()[:3], self.SLOW_TO_BUCKET)
 
-    def test_leave_purge_bucket_goes_to_the_approach_point(self):
+    def test_paused_leave_purge_bucket_only_steps_out_along_x(self):
+        # RESUME leaves with notower's exit: straight out along X, no Z
         board = self._fixture('paused')
+        toolhead = board.printer.lookup_object('toolhead')
         board.cmd_leave_purge_bucket(GCmd())
-        self.assertEqual(self._moves(), ['G1 X250.0000 Y250.0000 F36000'])
+        toolhead.manual_move.assert_called_once_with([271.5, None, None], 50.)
+        self.assertEqual(self._moves(), [])
         board._raise_z.assert_not_called()
-
-    def test_idle_leave_purge_bucket_stays_slow(self):
-        board = self._fixture('standby')
-        board.cmd_leave_purge_bucket(GCmd())
-        self.assertEqual(self._moves(), ['G1 X250.0000 Y250.0000 F6000'])
-
-    def test_leave_purge_bucket_refuses_beside_the_docks(self):
-        board = self._fixture('paused', position=(290., 100., 1.4))
-        with self.assertRaisesRegex(RuntimeError, 'beside the docks'):
-            board.cmd_leave_purge_bucket(GCmd())
-        board._run.assert_not_called()
 
     def test_status_exposes_the_purge_spot_for_macros(self):
         self.board.attached_tool_from_pins = lambda: 1
