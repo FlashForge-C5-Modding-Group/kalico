@@ -105,13 +105,13 @@ class Creator5AfcSensorTest(unittest.TestCase):
         runout, source, calls = self._runout_lane(None)
         runout(source)
         source.gcode.run_script.assert_called_once_with(
-            'PAUSE\nC5_FILAMENT_RUNOUT TOOL=0')
+            'PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=0')
 
     def test_runout_with_empty_backup_asks(self):
         runout, source, calls = self._runout_lane('extruder2', backup_loaded=False)
         runout(source)
         source.gcode.run_script.assert_called_once_with(
-            'PAUSE\nC5_FILAMENT_RUNOUT TOOL=0')
+            'PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=0')
 
     def test_eject_tells_operator_to_use_the_cutter(self):
         load_unload_sequence = load_method('AFC_extruder.py', 'AFCExtruder',

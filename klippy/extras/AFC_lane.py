@@ -1249,7 +1249,10 @@ class AFCLane:
             self.logger.info("Infinite Spool: T%d ran out, switching to T%d" % (tool, to))
         try:
             if to is None:
-                self.gcode.run_script("PAUSE\nC5_FILAMENT_RUNOUT TOOL=%d" % tool)
+                # REASON=runout: PAUSE leaves the move and heaters to
+                # C5_FILAMENT_RUNOUT
+                self.gcode.run_script(
+                    "PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=%d" % tool)
             else:
                 # No PAUSE: the print only stops for the switch, which resumes
                 # it; a failed switch pauses it (AFC_error)

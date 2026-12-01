@@ -33,6 +33,8 @@ HOLDER_REFERENCE_Y_PITCH = 50.
 SWITCH_POLL_MS = 50
 # Longest single extrude of a purge (max_extrude_only_distance is 500)
 PURGE_CHUNK_MM = 100.
+# Every purge ends with this retract; RESUME primes it back before printing
+PURGE_RETRACT_MM = 5.
 
 
 class Creator5MiscSwitch:
@@ -1294,9 +1296,17 @@ class Creator5Toolchanger:
                        feed=self.offset_calibration_lift_speed * 60.)
             self._run('M400')
 
-    def _move_to_prep_bucket(self, feed=None):
+    # The trip from the print area into the purge spot, via
+    # prep_approach_x/y in G-code (tool offset) coordinates. feed: the
+    # faster trip notower and PAUSE ask for with SPEED=.
+    def _move_to_prep_bucket(self, feed=None, raise_z=True):
         # Travel inboard before entering the rear-right preparation area.
-        self._raise_z()
+        if raise_z:
+            self._raise_z()
+        if self._at_purge_spot():
+            # Already parked there (paused, or heating before this purge):
+            # going out to prep_approach and back in is only a jerk.
+            return
         self._move(x=self.prep_approach_x, feed=feed or 6000, machine=False)
         self._move(y=self.prep_approach_y, feed=feed or 6000, machine=False)
         self._move(x=self.purge_x, y=self.purge_y,
@@ -1318,6 +1328,19 @@ class Creator5Toolchanger:
             self.printer.get_reactor().monotonic()).get('homed_axes', '')
         if 'x' in homed and 'y' in homed:
             self._leave_bucket()
+
+    def _at_purge_spot(self):
+        # G-code position, the same coordinates the bucket moves use
+        pos = self.printer.lookup_object('gcode_move').get_status()[
+            'gcode_position']
+        return (abs(pos[0] - self.purge_x) < .01
+                and abs(pos[1] - self.purge_y) < .01)
+
+    def _print_paused(self):
+        # Paused with a part on the bed: Z must stay where the print left it.
+        stats = self.printer.lookup_object('print_stats', None)
+        return stats is not None and stats.get_status(
+            self.printer.get_reactor().monotonic())['state'] == 'paused'
 
     def _validate_purge_envelope(self, error):
         if (not all(math.isfinite(value) for value in (
@@ -2633,21 +2656,24 @@ class Creator5Toolchanger:
         dock, grab, attached = self._preflight(gcmd)
         if attached is None:
             raise gcmd.error('No attached tool to move to the purge bucket')
-        # SPEED (mm/s) and ACCEL: notower's faster trip during a print
+        # Paused: stay at the paused height, the bed must not move.
+        paused = self._print_paused()
+        # SPEED (mm/s) and ACCEL: the faster trip notower and PAUSE ask for
         speed = gcmd.get_float('SPEED', None, above=0.)
         accel = gcmd.get_float('ACCEL', None, above=0.)
+
         def move():
-            self._raise_z()
+            if not paused:
+                self._raise_z()
             self._run('G90')
-            self._move_to_prep_bucket(speed * 60. if speed else None)
+            self._move_to_prep_bucket(speed * 60. if speed else None,
+                                      raise_z=not paused)
         self._with_motion(gcmd, move, accel=accel)
 
     def _verify_purge_z(self, gcmd):
         # A paused print keeps the offset it was printing with. C5_AUTO_NOZZLE_Z
         # here would count the difference as baby stepping once RESUME restores it.
-        stats = self.printer.lookup_object('print_stats', None)
-        if stats is None or stats.get_status(
-                self.printer.get_reactor().monotonic())['state'] != 'paused':
+        if not self._print_paused():
             self.cmd_verify_nozzle_z(gcmd)
             return
         origin = self.printer.lookup_object('gcode_move').get_status()[
@@ -2675,16 +2701,21 @@ class Creator5Toolchanger:
         if not heater.get_status(self.printer.get_reactor().monotonic()).get(
                 'can_extrude'):
             raise gcmd.error('T%d is not hot enough to purge' % attached)
+        # Paused with a part on the bed: no Z moves at all. Lifting to safe_z
+        # and then going to purge_z would raise the bed toward the nozzle.
+        move_z = not self._print_paused()
+
         def purge():
             # The carriage has one physical drive. These logical extruder
             # objects select the attached hotend's temperature/flow context.
             self._run('ACTIVATE_EXTRUDER EXTRUDER=%s' % extruder)
             self._run('SAVE_GCODE_STATE NAME=C5_PURGE_PREP')
-            self._raise_z()
+            if move_z:
+                self._raise_z()
             try:
                 self._run('G90')
-                self._move_to_prep_bucket()
-                if not keep_z:
+                self._move_to_prep_bucket(raise_z=move_z)
+                if move_z and not keep_z:
                     self._move(z=self.purge_z, feed=600, machine=False)
                 self._run('M83')
                 # One extrude-only move may not exceed
@@ -2694,11 +2725,14 @@ class Creator5Toolchanger:
                     step = min(PURGE_CHUNK_MM, left)
                     self._run('G1 E%.3f F%.0f' % (step, speed * 60.))
                     left -= step
-                self._run('G1 E-5 F1200')
+                self._run('G1 E-%.0f F1200' % PURGE_RETRACT_MM)
                 self._run('M400')
+                # Still at the purge spot, retracted: anything that must run
+                # before the head leaves the spot (e.g. a wipe) goes here.
             finally:
                 try:
-                    self._raise_z()
+                    if move_z:
+                        self._raise_z()
                 finally:
                     self._run('RESTORE_GCODE_STATE NAME=C5_PURGE_PREP')
         gcmd.respond_info('T%d purging %.1f mm at X%.1f Y%.1f before cooldown'
@@ -3127,7 +3161,15 @@ class Creator5Toolchanger:
                 'busy': self.busy,
                 'build_plate_detected': self.build_plate_detected,
                 'dock_positions': [list(p) for p in self.docks],
-                'tool_measurements': [list(p) for p in self.measurements]}
+                'tool_measurements': [list(p) for p in self.measurements],
+                # Purge spot and its approach waypoint (G-code coordinates),
+                # so macros never hard-code them
+                'purge_x': self.purge_x, 'purge_y': self.purge_y,
+                'prep_approach_x': self.prep_approach_x,
+                'prep_approach_y': self.prep_approach_y,
+                'purge_retract': PURGE_RETRACT_MM,
+                # mm/s, for RESUME's return to the print
+                'travel_speed': self.clear_travel_speed}
 
 
 def load_config(config):
