@@ -47,15 +47,16 @@ class Creator5AfcSensorTest(unittest.TestCase):
                                'handle_start_runout')
         source = mock.Mock()
         source.creator5_tool_index = 2
-        source.runout_distance = 372.
-        source.runout_sensor_to_nozzle_distance = 385.
+        source.runout_distance = 572.
+        source.runout_remaining_length = 130.
         source.fila_tool_start.runout_helper.filament_present = False
         source.fila_tool_start.runout_helper.event_delay = 3.
         source.reactor.monotonic.return_value = 10.
         callback(source, 10.)
         source.logger.info.assert_called_once_with(
-            'T2 filament runout alert: 372 mm extruded after the sensor '
-            'cleared; estimated 13 mm of filament remains to the nozzle.')
+            'T2 filament runout alert: 572 mm extruded after the sensor '
+            'cleared; estimated 130 mm of filament will remain after runout '
+            'retraction.')
         source._handle_toolhead_sensor_runout.assert_called_once_with(
             False, 'tool_start')
 

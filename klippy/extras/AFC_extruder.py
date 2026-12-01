@@ -245,9 +245,26 @@ class AFCExtruder:
         self.buffer_name                = config.get('buffer', None)                                                    # Buffer to use for extruder, this variable can be overridden per lane
         self.enable_sensors_in_gui      = config.getboolean("enable_sensors_in_gui",    self.afc.enable_sensors_in_gui) # Set to True toolhead sensors switches as filament sensors in mainsail/fluidd gui, overrides value set in AFC.cfg
         self.enable_runout              = config.getboolean("enable_tool_runout",       self.afc.enable_tool_runout)
-        # Millimetres to consume after a Creator 5 tool-start switch clears.
+        # Older configs set the extrusion delay directly. Creator 5 can instead
+        # specify the desired removable tail after its runout retraction.
         self.runout_distance            = config.getfloat("runout_distance", 0., minval=0.)
-        # Measured path length lets runout messages estimate the remaining tail.
+        self.runout_remaining_length = config.getfloat(
+            "runout_remaining_length", None, minval=0.)
+        self.runout_tail_length_at_sensor = config.getfloat(
+            "runout_tail_length_at_sensor", None, above=0.)
+        if self.runout_remaining_length is not None:
+            if self.runout_tail_length_at_sensor is None:
+                raise config.error("runout_tail_length_at_sensor is required "
+                                   "with runout_remaining_length")
+            if self.runout_distance:
+                raise config.error("Use runout_remaining_length or "
+                                   "runout_distance, not both")
+            if self.runout_remaining_length >= self.runout_tail_length_at_sensor:
+                raise config.error("runout_remaining_length must be smaller "
+                                   "than runout_tail_length_at_sensor")
+            self.runout_distance = (self.runout_tail_length_at_sensor
+                                    - self.runout_remaining_length)
+        # Legacy estimate for installations using a direct extrusion delay.
         self.runout_sensor_to_nozzle_distance = config.getfloat(
             "runout_sensor_to_nozzle_distance", 0., minval=0.)
         self.enable_runout_in_bypass    = config.getboolean("enable_runout_in_bypass", self.afc.enable_runout_in_bypass)
@@ -647,7 +664,11 @@ class AFCExtruder:
             message = ("T%d filament runout alert: %.0f mm extruded after "
                        "the sensor cleared" % (self.creator5_tool_index,
                                                self.runout_distance))
-            if self.runout_sensor_to_nozzle_distance > 0:
+            if self.runout_remaining_length is not None:
+                message += ("; estimated %.0f mm of filament will remain "
+                            "after runout retraction" %
+                            self.runout_remaining_length)
+            elif self.runout_sensor_to_nozzle_distance > 0:
                 remaining = max(0., self.runout_sensor_to_nozzle_distance
                                 - self.runout_distance)
                 message += ("; estimated %.0f mm of filament remains to the "
@@ -685,10 +706,13 @@ class AFCExtruder:
                 and getattr(self, "creator5_tool_index", None) is not None
                 and self.runout_distance > 0
                 and self.afc.function.is_printing() and self.on_shuttle()):
-            self.logger.info(
-                "T%d filament runout sensor cleared; waiting for %.0f mm "
-                "of extrusion before the runout alert."
-                % (self.creator5_tool_index, self.runout_distance))
+            message = ("T%d filament runout sensor cleared; waiting for %.0f "
+                       "mm of extrusion before the runout alert" %
+                       (self.creator5_tool_index, self.runout_distance))
+            if self.runout_remaining_length is not None:
+                message += (" to leave about %.0f mm after retraction" %
+                            self.runout_remaining_length)
+            self.logger.info(message + ".")
         if self.tc_unit_name and self.is_standalone():
             if state != self.tool_start_state:
                 self.tc_lane._load_state = state
