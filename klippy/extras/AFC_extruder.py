@@ -247,6 +247,9 @@ class AFCExtruder:
         self.enable_runout              = config.getboolean("enable_tool_runout",       self.afc.enable_tool_runout)
         # Millimetres to consume after a Creator 5 tool-start switch clears.
         self.runout_distance            = config.getfloat("runout_distance", 0., minval=0.)
+        # Measured path length lets runout messages estimate the remaining tail.
+        self.runout_sensor_to_nozzle_distance = config.getfloat(
+            "runout_sensor_to_nozzle_distance", 0., minval=0.)
         self.enable_runout_in_bypass    = config.getboolean("enable_runout_in_bypass", self.afc.enable_runout_in_bypass)
         self.debounce_delay             = config.getfloat("debounce_delay",             self.afc.debounce_delay)
         self.deadband                   = config.getfloat("deadband", 2)                                                # Deadband for extruder heater, default is 2 degrees Celsius
@@ -639,6 +642,17 @@ class AFCExtruder:
 
         :param eventtime: Event time from the button press
         """
+        if (self.creator5_tool_index is not None and self.runout_distance > 0
+                and not self.fila_tool_start.runout_helper.filament_present):
+            message = ("T%d filament runout alert: %.0f mm extruded after "
+                       "the sensor cleared" % (self.creator5_tool_index,
+                                               self.runout_distance))
+            if self.runout_sensor_to_nozzle_distance > 0:
+                remaining = max(0., self.runout_sensor_to_nozzle_distance
+                                - self.runout_distance)
+                message += ("; estimated %.0f mm of filament remains to the "
+                            "nozzle" % remaining)
+            self.logger.info(message + ".")
         self._handle_toolhead_sensor_runout(self.fila_tool_start.runout_helper.filament_present, "tool_start")
         self.fila_tool_start.runout_helper.reset_runout_distance_info()
         self.fila_tool_start.runout_helper.min_event_systime = self.reactor.monotonic() + self.fila_tool_start.runout_helper.event_delay
@@ -667,6 +681,14 @@ class AFCExtruder:
         :param eventtime: Event time from the button press
         :param state: Boolean indicating sensor state (True = filament present, False = runout)
         """
+        if (not state and state != self.tool_start_state
+                and getattr(self, "creator5_tool_index", None) is not None
+                and self.runout_distance > 0
+                and self.afc.function.is_printing() and self.on_shuttle()):
+            self.logger.info(
+                "T%d filament runout sensor cleared; waiting for %.0f mm "
+                "of extrusion before the runout alert."
+                % (self.creator5_tool_index, self.runout_distance))
         if self.tc_unit_name and self.is_standalone():
             if state != self.tool_start_state:
                 self.tc_lane._load_state = state

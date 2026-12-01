@@ -42,6 +42,23 @@ def load_method(filename, class_name, method_name, symbols=None):
 
 
 class Creator5AfcSensorTest(unittest.TestCase):
+    def test_runout_alert_reports_estimated_tail(self):
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'handle_start_runout')
+        source = mock.Mock()
+        source.creator5_tool_index = 2
+        source.runout_distance = 372.
+        source.runout_sensor_to_nozzle_distance = 385.
+        source.fila_tool_start.runout_helper.filament_present = False
+        source.fila_tool_start.runout_helper.event_delay = 3.
+        source.reactor.monotonic.return_value = 10.
+        callback(source, 10.)
+        source.logger.info.assert_called_once_with(
+            'T2 filament runout alert: 372 mm extruded after the sensor '
+            'cleared; estimated 13 mm of filament remains to the nozzle.')
+        source._handle_toolhead_sensor_runout.assert_called_once_with(
+            False, 'tool_start')
+
     def test_distance_uses_the_sensor_tools_extruder_across_tool_changes(self):
         position = load_method('AFC_extruder.py', 'AFCExtruder',
                                '_creator5_sensor_extruder_pos')
