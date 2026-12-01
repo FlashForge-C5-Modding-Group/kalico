@@ -105,13 +105,13 @@ class Creator5AfcSensorTest(unittest.TestCase):
         runout, source, calls = self._runout_lane(None)
         runout(source)
         source.gcode.run_script.assert_called_once_with(
-            'PAUSE\nC5_FILAMENT_RUNOUT TOOL=0')
+            'PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=0')
 
     def test_runout_with_empty_backup_asks(self):
         runout, source, calls = self._runout_lane('extruder2', backup_loaded=False)
         runout(source)
         source.gcode.run_script.assert_called_once_with(
-            'PAUSE\nC5_FILAMENT_RUNOUT TOOL=0')
+            'PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=0')
 
     def test_eject_tells_operator_to_use_the_cutter(self):
         load_unload_sequence = load_method('AFC_extruder.py', 'AFCExtruder',
@@ -498,6 +498,25 @@ class Creator5AfcSensorTest(unittest.TestCase):
         lane.set_tool_unloaded.assert_not_called()
         lane.set_unloaded.assert_not_called()
 
+    def test_on_shuttle_leaves_a_unit_fed_head_alone(self):
+        # Fed by a unit's lane (an ACE), the head's own standalone lane must
+        # not be marked loaded: it would name a lane that no longer exists
+        on_shuttle = load_method('AFC_extruder.py', 'AFCExtruder',
+                                 'on_shuttle', symbols={
+                                     'AFCLaneState': AFCLaneState})
+        toolchanger = mock.Mock()
+        toolchanger.attached_tool_from_pins.return_value = 1
+        lane = mock.Mock(tool_loaded=False, status=AFCLaneState.NONE)
+        source = types.SimpleNamespace(
+            creator5_tool_index=1, tool_start_state=True, tc_lane=lane,
+            creator5_mount_error=None, no_lanes=False,
+            printer=mock.Mock(
+                lookup_object=mock.Mock(return_value=toolchanger)))
+
+        self.assertTrue(on_shuttle(source))
+        lane.set_tool_loaded.assert_not_called()
+        lane.set_loaded.assert_not_called()
+
     def test_on_shuttle_downgrades_tooled_to_loaded_once_docked(self):
         # AFCLaneState.TOOLED means "mounted in the toolhead right now" --
         # Mainsail/grumpyscreen grey out Eject and swap Load->Unload based on
@@ -548,7 +567,8 @@ class Creator5AfcSensorTest(unittest.TestCase):
         lane = mock.Mock(extruder_obj=types.SimpleNamespace(
             creator5_tool_index=0))
         afc = types.SimpleNamespace(position_saved=False, in_toolchange=False,
-                                    afcDeltaTime=mock.Mock())
+                                    afcDeltaTime=mock.Mock(),
+                                    _creator5_multiplex_swap_needed=lambda lane: False)
         afc.save_pos = mock.Mock(side_effect=lambda: setattr(
             afc, 'position_saved', True))
         afc.restore_pos = mock.Mock()

@@ -392,6 +392,47 @@ test_slip_tracking(void)
 }
 
 static void
+test_slip_gaps(void)
+{
+    struct c5_mclib_motor m;
+    struct c5_mclib_health h;
+    int i;
+
+    // A gap keeps the reference: the drift goes on from the last sample
+    c5_mclib_init(&m, 0);
+    c5_mclib_track_health(&m, 0.0f, 0, C5_TRACK_ON);
+    c5_mclib_track_health(&m, 1.0f, 0, C5_TRACK_ON);
+    c5_mclib_track_health(&m, 0.0f, 0, C5_TRACK_GAP);
+    c5_mclib_track_health(&m, 2.0f, 0, C5_TRACK_ON);
+    c5_mclib_take_health(&m, &h);
+    CHECK(h.tracked == 3 && h.drift > 1.99f && h.drift < 2.01f,
+          "a gap must keep the reference");
+
+    // An offset off the whole cycle fades; a counted cycle stays
+    c5_mclib_init(&m, 0);
+    for (i = 0; i < 200000; i++)
+        c5_mclib_track_health(&m, 2.0f, 0, C5_TRACK_ON);
+    c5_mclib_track_health(&m, 3.0f, 0, C5_TRACK_ON);
+    for (i = 0; i < 100000; i++)
+        c5_mclib_track_health(&m, 3.0f, 0, C5_TRACK_ON);
+    c5_mclib_take_health(&m, &h);
+    CHECK(h.drift < 0.01f && h.drift > -0.01f && h.slips == 0,
+          "an offset must fade back to the cycle");
+    float e = 0.0f;
+    for (i = 0; i < 800; i++) {
+        e += 0.01f;
+        if (e > 3.14159265f)
+            e -= 6.2831853f;
+        c5_mclib_track_health(&m, e, 0, C5_TRACK_ON);
+    }
+    for (i = 0; i < 100000; i++)
+        c5_mclib_track_health(&m, e, 0, C5_TRACK_ON);
+    c5_mclib_take_health(&m, &h);
+    CHECK(h.slips == 1 && h.drift > 6.27f && h.drift < 6.29f,
+          "a counted cycle must stay counted");
+}
+
+static void
 test_slip_modes(void)
 {
     struct c5_mclib_motor m;
@@ -404,11 +445,29 @@ test_slip_modes(void)
     c5_mclib_take_health(&m, &h);
     CHECK(h.tracked == 0, "moving mode must not track while holding");
 
+    // Holding still there's no back-EMF to follow: a gap, not a sample
     c5_mclib_slip_mode(&m, C5_SLIP_HOLDING);
     c5_mclib_update(&m, 200u, 0.0f, 0.0f, &out);
     c5_mclib_take_health(&m, &h);
-    CHECK(h.tracked == 1 && h.samples == 0,
-          "holding mode must track while holding");
+    CHECK(h.tracked == 0 && h.samples == 0,
+          "holding still without back-EMF must not be tracked");
+    CHECK(m.track_source == 0u, "a gap must not pick an angle source");
+
+    // Once the standstill part is learned, back-EMF from the rotor moving
+    // is tracked
+    for (uint32_t i = 0; i < 2100u; i++)
+        c5_mclib_update(&m, 300u + i, 0.0f, 0.0f, &out);
+    m.observer.filtered_injection_a = 0.0f;
+    m.observer.filtered_injection_b = 0.0f;
+    c5_mclib_take_health(&m, &h);
+    m.emf_resid_d = 1.0f;
+    m.emf_resid_q = 0.0f;
+    m.emf_base_d = -1.0f;
+    m.observer.filter_coefficient = 0.0f;
+    c5_mclib_update(&m, 5000u, 0.0f, 0.0f, &out);
+    c5_mclib_take_health(&m, &h);
+    CHECK(h.tracked == 1 && m.track_source == 2u,
+          "back-EMF while holding must be tracked");
 
     c5_mclib_disable(&m);
     c5_mclib_slip_mode(&m, C5_SLIP_ALWAYS);
@@ -557,9 +616,6 @@ test_xy_crossover_resonance_and_limits(void)
     static const uint32_t retain_fast[8] = {
         1334, 13665, 13665, 13665, 11765, 11765, 3234, 11765,
     };
-    static const uint32_t leave_fast[8] = {
-        1825, 13174, 13174, 13174, 9552, 9552, 5447, 9552,
-    };
     struct c5_mclib_motor m;
     struct c5_mclib_output out;
     uint32_t now = prepare_xy_period(&m, 1, 2242);
@@ -583,7 +639,9 @@ test_xy_crossover_resonance_and_limits(void)
     now += 2444u;
     c5_mclib_update(&m, now, 0.0f, 0.0f, &out);
     CHECK(m.fast_mode == 0, "XY exits fast mode above 2443");
-    expect_output("crossover 2444 waveform", &out, 1, leave_fast);
+    // Leaving fast mode carries on from the voltage it applied (the stock
+    // code jumped ~2200 counts on phase B here)
+    expect_output("crossover 2444 waveform", &out, 1, retain_fast);
 
     const uint8_t slots[] = { 1, 2, 4 };
     for (uint8_t direction = 0; direction < 2; direction++) {
@@ -592,21 +650,13 @@ test_xy_crossover_resonance_and_limits(void)
             struct c5_mclib_output base_out, damped_out;
             uint8_t tdx = slots[i];
 
-            now = prepare_xy_period(&baseline, direction, 2467);
-            prepare_xy_period(&damped, direction, 2467);
-            c5_mclib_resonance(&damped, tdx, 500, 300, 1700);
-            c5_mclib_update(&baseline, now, 0.0f, 0.0f, &base_out);
-            c5_mclib_update(&damped, now, 0.0f, 0.0f, &damped_out);
-            CHECK(outputs_equal(&base_out, &damped_out),
-                  "TDX compensation must be off at period 2467");
-
             now = prepare_xy_period(&baseline, direction, 2468);
             prepare_xy_period(&damped, direction, 2468);
             c5_mclib_resonance(&damped, tdx, 500, 300, 1700);
             c5_mclib_update(&baseline, now, 0.0f, 0.0f, &base_out);
             c5_mclib_update(&damped, now, 0.0f, 0.0f, &damped_out);
             CHECK(!outputs_equal(&base_out, &damped_out),
-                  "TDX slots 1/2/4 must affect period 2468");
+                  "TDX slots 1/2/4 must affect the output");
 
             struct c5_mclib_motor selected_phase, unselected_phase;
             struct c5_mclib_output selected_out, unselected_out;
@@ -832,6 +882,186 @@ test_zero_period_steps(void)
                   &out, 1, zero_period);
 }
 
+static float
+phase_angle(uint16_t phase)
+{
+    return (float)phase * 0x1.921fb8p-14f;
+}
+
+static void
+test_next_step_interpolation(void)
+{
+    struct c5_mclib_motor m;
+    struct c5_mclib_output out;
+    const uint32_t period = 20000;
+
+    setup_z(&m, 1000, 1000);
+    c5_mclib_direction(&m, 1);
+    c5_mclib_enable(&m, 0);
+    uint32_t now = step_many(&m, 0, period, 4);
+    uint16_t phase = m.phase, inc = m.phase_increment;
+
+    // Slowing down: the next step is two periods away, so halfway through
+    // the last period the angle is a quarter of the way to it.
+    c5_mclib_next_step(&m, now + 2 * period, C5_NEXT_AT);
+    c5_mclib_update(&m, now + period / 2, 0.0f, 0.0f, &out);
+    expect_float_close("slowing step quarter way", m.command_angle,
+                       phase_angle(phase + inc / 4), 1e-6f);
+    c5_mclib_update(&m, now + period, 0.0f, 0.0f, &out);
+    expect_float_close("slowing step halfway", m.command_angle,
+                       phase_angle(phase + inc / 2), 1e-6f);
+
+    // Without the next step's time it assumes the period repeats
+    c5_mclib_next_step(&m, 0, C5_NEXT_UNKNOWN);
+    c5_mclib_update(&m, now + period / 2, 0.0f, 0.0f, &out);
+    expect_float_close("unknown next step halfway", m.command_angle,
+                       phase_angle(phase + inc / 2), 1e-6f);
+
+    // Last queued step: hold on it rather than run past
+    c5_mclib_next_step(&m, 0, C5_NEXT_NONE);
+    c5_mclib_update(&m, now + period, 0.0f, 0.0f, &out);
+    expect_float_close("no next step holds", m.command_angle,
+                       phase_angle(phase), 1e-6f);
+
+    // A step forgets the old next step
+    c5_mclib_step(&m, now + period);
+    expect_u32("step resets next state", m.next_state, C5_NEXT_UNKNOWN);
+
+    // Reversal: the next step goes back, so the angle heads back too
+    now += period;
+    phase = m.phase;
+    c5_mclib_direction(&m, 0);
+    c5_mclib_next_step(&m, now + period, C5_NEXT_AT);
+    c5_mclib_update(&m, now + period / 2, 0.0f, 0.0f, &out);
+    expect_float_close("reversing step halfway", m.command_angle,
+                       phase_angle(phase - inc / 2), 1e-6f);
+
+    // Past the scheduled time it stops just short of the next step
+    c5_mclib_update(&m, now + 3 * period, 0.0f, 0.0f, &out);
+    expect_float_close("late step clamps", m.command_angle,
+                       phase_angle(phase - inc + 1), 1e-6f);
+}
+
+// The correction for one table harmonic, as vfa_correction sends it: lead
+// for the current loop, angle run ahead by the delay
+static float
+compensated(const struct c5_mclib_motor *m, float k, float omega, float sp,
+            float cp)
+{
+    float x = k * omega * m->inductance / m->d_pi.kp;
+    float angle = k * (m->command_angle + omega * m->vfa_delay);
+    return (sp - x * cp) * sinf(angle) + (cp + x * sp) * cosf(angle);
+}
+
+static void
+test_ripple_correction(void)
+{
+    struct c5_mclib_motor m;
+    struct c5_mclib_output out;
+    // exponent 4: 64 steps per electrical cycle, so 20000-tick steps at
+    // 100MHz run the electrical angle at 100e6 / (20000 * 64) = 78.125 Hz
+    const uint32_t period = 20000;
+    const float omega = 2.0f * (float)M_PI * 78.125f;
+
+    setup_z(&m, 1000, 1000);
+    c5_mclib_direction(&m, 1);
+    c5_mclib_enable(&m, 0);
+    expect_float_close("default delay", m.vfa_delay, 75e-6f, 1e-9f);
+    c5_mclib_ripple(&m, 4, 1, 0, 1, 50000, 50, 0);
+    CHECK(m.ripple_active, "a ripple table turns correction on");
+    c5_mclib_update(&m, 20, 0.0f, 0.0f, &out);
+    expect_float_close("no correction while holding", m.reference_d,
+                       0.0f, 1e-9f);
+
+    uint32_t now = step_many(&m, 0, period, 3);
+    c5_mclib_next_step(&m, now + period, C5_NEXT_AT);
+    c5_mclib_update(&m, now, 0.0f, 0.0f, &out);
+    expect_float_close("one point, compensated", m.reference_d,
+                       -compensated(&m, 4.0f, omega, 0.05f, 0.0f), 3e-4f);
+
+    // The delay runs the angle ahead; with none, only the lead is left
+    c5_mclib_vfa_delay(&m, 0);
+    c5_mclib_update(&m, now + 1, 0.0f, 0.0f, &out);
+    float x = 4.0f * omega * m.inductance / m.d_pi.kp;
+    float angle = 4.0f * m.command_angle;
+    expect_float_close("lead without delay", m.reference_d,
+                       -0.05f * (sinf(angle) + x * cosf(angle)), 3e-4f);
+    CHECK(x > 0.05f, "the lead must be measurable at 78 Hz");
+    c5_mclib_vfa_delay(&m, 120000);
+    expect_float_close("delay in ns", m.vfa_delay, 120e-6f, 1e-9f);
+
+    // Past a table's last point (40, 50 Hz) its last value holds
+    c5_mclib_ripple(&m, 4, 1, 0, 2, 40000, 30, 0);
+    c5_mclib_ripple(&m, 4, 1, 1, 2, 50000, 50, 0);
+    c5_mclib_update(&m, now + 2, 0.0f, 0.0f, &out);
+    expect_float_close("last point holds above the table", m.reference_d,
+                       -compensated(&m, 4.0f, omega, 0.05f, 0.0f), 3e-4f);
+    // Below a table's first point (100, 200 Hz) its first value holds
+    c5_mclib_ripple(&m, 4, 1, 0, 2, 100000, 50, 0);
+    c5_mclib_ripple(&m, 4, 1, 1, 2, 200000, 30, 0);
+    c5_mclib_update(&m, now + 3, 0.0f, 0.0f, &out);
+    expect_float_close("first point holds below the table", m.reference_d,
+                       -compensated(&m, 4.0f, omega, 0.05f, 0.0f), 3e-4f);
+
+    // Two points: 60 Hz 50 mA at 0, 100 Hz 50 mA at pi/2; 78.125 Hz is
+    // 45% of the way, so sin part 27.5 mA and cos part 22.5 mA
+    c5_mclib_ripple(&m, 4, 1, 0, 2, 60000, 50, 0);
+    c5_mclib_ripple(&m, 4, 1, 1, 2, 100000, 50, 1571);
+    c5_mclib_update(&m, now + 4, 0.0f, 0.0f, &out);
+    expect_float_close("interpolated correction", m.reference_d,
+                       -compensated(&m, 4.0f, omega, 0.0275f, 0.0225f),
+                       3e-4f);
+
+    // Reverse has its own (empty) table
+    c5_mclib_direction(&m, 0);
+    c5_mclib_update(&m, now + 5, 0.0f, 0.0f, &out);
+    expect_float_close("reverse table empty", m.reference_d, 0.0f, 1e-9f);
+
+    c5_mclib_ripple(&m, 4, 1, 0, 0, 0, 0, 0);
+    CHECK(!m.ripple_active, "count 0 clears the table");
+    c5_mclib_ripple(&m, 9, 1, 0, 1, 50000, 50, 0);
+    c5_mclib_ripple(&m, 4, 1, 3, 2, 50000, 50, 0);
+    CHECK(!m.ripple_active, "bad harmonic or index is ignored");
+}
+
+static void
+test_ripple_replaces_stock_damping(void)
+{
+    struct c5_mclib_motor m;
+    struct c5_mclib_output out;
+    const uint32_t period = 20000; // 78.125 Hz electrical
+
+    setup_xy(&m, 0, 1000, 1000);
+    c5_mclib_direction(&m, 1);
+    c5_mclib_enable(&m, 0);
+    c5_mclib_resonance(&m, 4, 40, 0, 0);
+    CHECK(m.ripple_active, "stock damping alone turns correction on");
+    uint32_t now = step_many(&m, 0, period, 3);
+    c5_mclib_next_step(&m, now + period, C5_NEXT_AT);
+    c5_mclib_update(&m, now, 0.0f, 0.0f, &out);
+    // Stock damping is as it always was: no lead, no delay
+    expect_float_close("stock damping applies without a table",
+                       m.reference_d, -0.04f * sinf(4.0f * m.command_angle),
+                       2e-4f);
+
+    // A zero table takes harmonic 4 over at every speed, even far outside
+    // its points
+    c5_mclib_ripple(&m, 4, 1, 0, 2, 10000, 0, 0);
+    c5_mclib_ripple(&m, 4, 1, 1, 2, 20000, 0, 0);
+    c5_mclib_update(&m, now + 1, 0.0f, 0.0f, &out);
+    expect_float_close("a table replaces stock damping", m.reference_d,
+                       0.0f, 1e-9f);
+
+    // Clearing the table hands harmonic 4 back to stock damping
+    c5_mclib_ripple(&m, 4, 1, 0, 0, 0, 0, 0);
+    c5_mclib_update(&m, now + 2, 0.0f, 0.0f, &out);
+    expect_float_close("stock damping returns without the table",
+                       m.reference_d, -0.04f * sinf(4.0f * m.command_angle),
+                       2e-4f);
+    c5_mclib_resonance(&m, 4, 0, 0, 0);
+    CHECK(!m.ripple_active, "no table and no damping turns it off");
+}
+
 static void
 test_stock_boot_microstep_defaults(void)
 {
@@ -880,6 +1110,7 @@ main(void)
     test_stall_gating_and_wrap();
     test_health_counters();
     test_slip_tracking();
+    test_slip_gaps();
     test_slip_modes();
     test_hold_run_and_current_ramp();
     test_acquisition();
@@ -888,6 +1119,9 @@ main(void)
     test_retained_fast_history();
     test_pi_saturation_reversal_recovery();
     test_zero_period_steps();
+    test_next_step_interpolation();
+    test_ripple_correction();
+    test_ripple_replaces_stock_damping();
     test_stock_boot_microstep_defaults();
     test_nonfinite_control_faults();
     return failures ? 1 : 0;

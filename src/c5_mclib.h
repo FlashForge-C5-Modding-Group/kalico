@@ -9,6 +9,10 @@
 
 #include <stdint.h>
 
+// The motor control path runs from RAM: a flash refill after the cache lost
+// it made single control updates take up to ~140 us instead of ~5 us
+#define C5_FAST __attribute__((section(".ramfunc.c5")))
+
 struct c5_mclib_pi {
     float kp, ki;
     float integral_min, integral_max;
@@ -32,18 +36,68 @@ struct c5_mclib_observer {
 // electrical cycles lost or gained (a cycle is four full steps), the
 // torque range, and how far the angle error drifted from where it was when
 // the stall detector armed.
+// One counted slip (kind 0) or a tracking stretch that ended with slips
+// still counted (kind 1), with the motor state at that moment
+#define C5_SLIP_LOG 16
+struct c5_mclib_slip_event {
+    uint32_t step_time, period, segment;
+    float error, step, drift, speed, omega;
+    int8_t level;
+    uint8_t kind, source, mode, fast_mode, slow, direction;
+};
+
 struct c5_mclib_health {
     float torque_min, torque_max, error_min, error_max, last_error;
     float drift;
     int32_t slips, level;
     uint32_t slip_total, stall_count, samples, tracked;
     uint8_t last_valid, stall_prev;
+    // samples since this tracking stretch began
+    uint32_t segment;
+    struct c5_mclib_slip_event log[C5_SLIP_LOG];
+    uint8_t log_count, log_next;
 };
 
+// Control loop duration bookkeeping: max and total cycles spent in the
+// control update per axis, over the samples counted since the last
+// c5_mclib_take_timing(). The caller measures the time around
+// c5_mclib_update(); this only accumulates.
+struct c5_mclib_timing {
+    uint32_t max, total, samples;
+    float d_integral_sum;
+    uint32_t d_integral_samples;
+    // squared current error while holding still (current sense noise)
+    float hold_noise_sum;
+    uint32_t hold_noise_samples;
+    // the same while running (update cost without the idle samples), the
+    // longest gap between control updates in motor ticks, and the updates
+    // that came a period or more late (a sample was lost)
+    uint64_t run_total;
+    uint32_t run_max, run_samples;
+    uint32_t gap_max, missed, last_update;
+    uint8_t have_last;
+    // Current tracking ripple while running below the fast-move speed: the
+    // d/q current error with its slow part (under ~100 Hz) taken out, which
+    // is the torque ripple the motor makes audible
+    float ripple_lp_d, ripple_lp_q;
+    double ripple_sum;
+    uint32_t ripple_samples;
+};
+
+
+#define C5_RIPPLE_HARMONICS 8
+#define C5_RIPPLE_POINTS 6
+
 struct c5_mclib_motor {
-    uint32_t last_step, last_period, elapsed;
+    uint32_t last_step, last_period, elapsed, next_step;
     uint32_t stop_timeout, hold_delay, ramp_ticks;
     uint32_t crossover_threshold, slow_threshold;
+    uint32_t crossover_hysteresis;
+    float feedforward_gain;
+    // commanded speed for the feedforward, low-passed (rad/s electrical)
+    float ff_omega;
+    // current PI gains at 100% (1 kHz bandwidth), for c5_mclib_pi_scale()
+    float pi_kp_base, pi_ki_base;
     float command_angle, stall_threshold;
     float resistance, inductance, motor_constant;
     float run_current, hold_current, active_current, decay_increment;
@@ -52,16 +106,38 @@ struct c5_mclib_motor {
     float reference_d, reference_q;
     float requested_d, requested_q;
     float filtered_torque, filtered_angle_error;
-    float resonance_amplitude[3];
-    float resonance_phase_forward[3];
-    float resonance_phase_reverse[3];
+    // VFA correction for harmonic k+1 of the electrical angle, per
+    // direction: a table of electrical frequency (Hz) against the current
+    // the motor should get (A, as sin and cos parts), held past its ends.
+    // The current loop's lag (c5_mclib_vfa_delay and the PI bandwidth) is
+    // compensated, so a point measured at one speed holds at the others.
+    struct c5_mclib_ripple_table {
+        float freq[C5_RIPPLE_POINTS], sin_part[C5_RIPPLE_POINTS];
+        float cos_part[C5_RIPPLE_POINTS];
+        uint8_t count;
+    } ripple[C5_RIPPLE_HARMONICS][2];
+    // Stock VFA damping (td1/td2/td4) as sin and cos parts per direction:
+    // used for harmonics 1, 2 and 4 that have no table, uncompensated
+    float damp_sin[3][2], damp_cos[3][2];
+    // Delay from the current command to the current (s), advanced over
+    float vfa_delay;
+    uint32_t step_period;
+    uint8_t ripple_active;
     struct c5_mclib_observer observer;
     struct c5_mclib_pi d_pi, q_pi, outer_pi;
     uint16_t phase, phase_increment, exponent;
-    uint8_t axis, interpolation, direction;
+    // interpolation: 0 off or C5_INTERP_LINEAR
+    uint8_t axis, interpolation, direction, step_direction, reversed;
     uint8_t mode, fast_mode, hold_transition, slow;
-    uint8_t quarter_count, stall, slip_mode;
+    uint8_t quarter_count, stall, slip_mode, next_state;
+    // Observer back-EMF estimate while (nearly) still, in the command frame:
+    // the bridge's dead time and the resistance mismatch. Taken out of the
+    // estimate to follow skipped steps below the fast-move speed.
+    float emf_base_d, emf_base_q, emf_resid_d, emf_resid_q;
+    uint16_t emf_learned, skipped;
+    uint8_t track_source;
     struct c5_mclib_health health;
+    struct c5_mclib_timing timing;
 };
 
 struct c5_mclib_acq {
@@ -79,6 +155,7 @@ struct c5_mclib_output {
 void c5_mclib_init(struct c5_mclib_motor *m, uint8_t axis);
 void c5_mclib_configure(struct c5_mclib_motor *m,
                         uint32_t rs, uint32_t ls, uint32_t km);
+#define C5_INTERP_LINEAR 1u
 void c5_mclib_microstep(struct c5_mclib_motor *m,
                         uint8_t interpolate, uint16_t exponent);
 void c5_mclib_current(struct c5_mclib_motor *m,
@@ -88,8 +165,26 @@ void c5_mclib_stall_threshold(struct c5_mclib_motor *m,
 void c5_mclib_resonance(struct c5_mclib_motor *m,
                         uint8_t tdx, uint32_t amp, uint32_t phase1,
                         uint32_t phase2);
+// Point index of count for harmonic (1..C5_RIPPLE_HARMONICS) ripple
+// correction in direction (0 reverse, 1 forward): electrical frequency in
+// millihertz, amplitude in milliamps, phase in milliradians. Points go in
+// rising frequency; count 0 clears the table.
+void c5_mclib_ripple(struct c5_mclib_motor *m, uint8_t harmonic,
+                     uint8_t direction, uint8_t index, uint8_t count,
+                     uint32_t freq_mhz, int32_t amp_ma, int32_t phase_mrad);
+// Current command to current delay the VFA correction runs ahead of, in
+// nanoseconds
+void c5_mclib_vfa_delay(struct c5_mclib_motor *m, uint32_t delay_ns);
 void c5_mclib_direction(struct c5_mclib_motor *m, uint8_t direction);
 void c5_mclib_step(struct c5_mclib_motor *m, uint32_t now);
+// When the step queue knows its next step: C5_NEXT_AT with its motor time,
+// or C5_NEXT_NONE when no step follows. A step resets it to C5_NEXT_UNKNOWN,
+// where interpolation assumes the last step period repeats.
+#define C5_NEXT_UNKNOWN 0u
+#define C5_NEXT_AT 1u
+#define C5_NEXT_NONE 2u
+void c5_mclib_next_step(struct c5_mclib_motor *m, uint32_t when,
+                        uint8_t state);
 void c5_mclib_enable(struct c5_mclib_motor *m, uint32_t now);
 void c5_mclib_disable(struct c5_mclib_motor *m);
 uint8_t c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
@@ -97,6 +192,14 @@ uint8_t c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
 uint8_t c5_mclib_stalled(const struct c5_mclib_motor *m);
 void c5_mclib_take_health(struct c5_mclib_motor *m,
                           struct c5_mclib_health *out);
+void c5_mclib_note_timing(struct c5_mclib_motor *m, uint32_t cycles,
+                          uint32_t now);
+void c5_mclib_take_timing(struct c5_mclib_motor *m,
+                          struct c5_mclib_timing *out);
+// d-axis back-EMF and cross-coupling feedforward in percent (0 = off)
+void c5_mclib_feedforward(struct c5_mclib_motor *m, uint32_t percent);
+// Current PI gains in percent of the stock 1 kHz bandwidth (100 = stock)
+void c5_mclib_pi_scale(struct c5_mclib_motor *m, uint32_t percent);
 // Slip tracking: C5_SLIP_MOVING only in fast moves (with the stall
 // detector), C5_SLIP_HOLDING also while holding still, C5_SLIP_ALWAYS
 // whenever the motor is enabled.
@@ -104,8 +207,18 @@ void c5_mclib_take_health(struct c5_mclib_motor *m,
 #define C5_SLIP_HOLDING 1u
 #define C5_SLIP_ALWAYS 2u
 void c5_mclib_slip_mode(struct c5_mclib_motor *m, uint8_t mode);
+// TRACKING: C5_TRACK_OFF restarts the drift on the next sample,
+// C5_TRACK_ON follows it, C5_TRACK_GAP skips this sample (the angle estimate
+// can't be trusted) and keeps the reference.
+#define C5_TRACK_OFF 0u
+#define C5_TRACK_ON 1u
+#define C5_TRACK_GAP 2u
 void c5_mclib_track_health(struct c5_mclib_motor *m, float error,
                            uint8_t armed, uint8_t tracking);
+// Slip log: index 0 is the oldest kept event; returns 0 past the end
+uint8_t c5_mclib_slip_event(const struct c5_mclib_motor *m, uint8_t index,
+                            struct c5_mclib_slip_event *out);
+void c5_mclib_clear_slip_log(struct c5_mclib_motor *m);
 void c5_mclib_acq_init(struct c5_mclib_acq *a);
 uint8_t c5_mclib_acquire(struct c5_mclib_acq *a,
                          int16_t raw0, int16_t raw1, float *ia, float *ib);

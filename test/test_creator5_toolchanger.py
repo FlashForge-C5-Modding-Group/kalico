@@ -25,10 +25,7 @@ with mock.patch.dict(sys.modules, {
     sensor_spec.loader.exec_module(filament_motion_sensor)
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / 'klippy' / 'extras' / 'creator5_toolchanger.py'
-SPEC = importlib.util.spec_from_file_location('creator5_toolchanger', MODULE_PATH)
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+MODULE = importlib.import_module('klippy.extras.creator5_toolchanger')
 
 
 class GCmd:
@@ -103,6 +100,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.dock_retry_speed = 40.
         self.board.pickup_grab_retries = 2
         self.board.pickup_mount_timeout_ms = 1000
+        self.board.dock_rehome = False
+        self.board.clog_confirm_ms = 0
         self.board.pullback_slow_distance = 20.
         self.board.pickup_departure_speed = 80.
         self.board.clear_travel_speed = 600.
@@ -116,15 +115,20 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.offset_calibration_lift = 3.
         self.board.offset_calibration_lift_speed = 10.
         self.board.safe_z = 10.
+        self.board.purge_x = 276.5
+        self.board.purge_y = 257.
         self.board.purge_exit_x = 5.
-        self.board.prep_approach_x = self.board.prep_approach_y = 250.
+        self.board.prep_approach_x = 250.
+        self.board.prep_approach_y = 250.
+        self.board.purge_z = 8.
+        self.board.purge_length = 50.
+        self.board.purge_speed = 3.
         self.board.scan_spans = {
             ('X', 1): 7., ('Y', 1): 7.,
             ('X', -1): 7., ('Y', -1): 7.}
         self.board._g28_passthrough = False
         self.board._offset_batch_active = False
         self.board.clog_switch = mock.Mock(enabled=True)
-        self.board.clog_confirm_ms = 0
         self.board.printer = mock.Mock()
         self.board.printer.lookup_object.return_value.get_status.return_value = {
             'homing_origin': (.1, .2, .3, 0.)}
@@ -169,6 +173,35 @@ class Creator5OffsetTests(unittest.TestCase):
             toolhead.get_position.return_value = position
             self.board._leave_bucket()
         self.board._move.assert_not_called()
+
+    def test_dock_keeps_a_unit_fed_lane_loaded(self):
+        afc = self._afc_tool_fixture('extruder0')
+        extruder = afc.tools['extruder']
+        extruder.is_standalone = lambda: False
+        lane = afc.lanes['extruder0']
+        lane.set_tool_unloaded = mock.Mock()
+        objects = {
+            'AFC': afc,
+            'AFC_extruder extruder0': extruder,
+            'toolhead': mock.Mock(get_position=lambda: [250., 0., 0., 0.]),
+            'gcode_move': types.SimpleNamespace(
+                get_status=lambda: {'homing_origin': (0., 0., 2., 0.)})}
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: objects.get(name, default))
+        self.board.approach_x = 250.
+        self.board.dock_predock_offset = 20.
+        self.board.dock_approach_speed = 25.
+        self.board.release_latch_wait_ms = 50
+        self.board.departure_speed = 90.
+        self.board._move = mock.Mock()
+        self.board._run = mock.Mock()
+        self.board._pause_ms = mock.Mock()
+        self.board._verify = mock.Mock()
+        self.board._button = mock.Mock(return_value=True)
+
+        self.board._dock(GCmd(), 0, raise_z=False)
+
+        lane.set_tool_unloaded.assert_not_called()
 
     def test_wheel_clog_resolves_numbered_and_legacy_t0_lanes(self):
         for alias in ('extruder0', 'extruder'):
@@ -907,9 +940,9 @@ class Creator5OffsetTests(unittest.TestCase):
             'T0 not seated after approach 1 of 3 (dock sensor open, mount '
             'sensor closed); backing out to retry',
             'T0 dock seated after 0 ms (approach 2 of 3)'])
-        # Pre-dock, approach, then back out 10 mm and push in again before
-        # the release and the departure to approach_x.
-        self.assertEqual(moves, [278., 288., 298., 288., 298., 250.])
+        # Pre-dock, slow in to the dock, then back out 10 mm and push in
+        # again before the release and the departure to approach_x.
+        self.assertEqual(moves, [278., 298., 288., 298., 250.])
 
     def test_dock_retries_slower_and_gives_up_after_configured_retries(self):
         board = self._dock_board(seated=False, at_mount=True)
@@ -1730,6 +1763,14 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._load_extruder_json()
         self.assertEqual(self.board.docks[0], [299., 51.])
 
+    @staticmethod
+    def _gcode_move_away():
+        # Head over the bed, away from the purge spot
+        gcode_move = mock.Mock()
+        gcode_move.get_status.return_value = {
+            'gcode_position': (120., 80., 8., 0.)}
+        return gcode_move
+
     def test_purge_flow_envelope_stops_at_x279(self):
         board = self.board
         board.purge_x, board.purge_y = 276.5, 260.
@@ -1764,7 +1805,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.printer.lookup_object.side_effect = (
             lambda name, *args: {
                 'extruder': heater, 'pa_adjust': pa,
-                'stepper_enable': self.stepper_enable}[name])
+                'stepper_enable': self.stepper_enable,
+                'gcode_move': self._gcode_move_away()}[name])
         self.board.printer.lookup_objects.return_value = []
         command = GCmd()
         self.board.cmd_flow_strokes(command)
@@ -1797,7 +1839,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.printer.lookup_object.side_effect = (
             lambda name, *args: {
                 'extruder': heater, 'pa_adjust': pa,
-                'stepper_enable': self.stepper_enable}[name])
+                'stepper_enable': self.stepper_enable,
+                'gcode_move': self._gcode_move_away()}[name])
         self.board.printer.lookup_objects.return_value = []
         command = GCmd()
         self.board.cmd_flow_strokes(command)
@@ -1840,7 +1883,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.printer.lookup_object.side_effect = (
             lambda name, *args: {
                 'extruder': heater, 'pa_adjust': pa,
-                'stepper_enable': self.stepper_enable}[name])
+                'stepper_enable': self.stepper_enable,
+                'gcode_move': self._gcode_move_away()}[name])
         self.board.printer.lookup_objects.return_value = drivers
         self.board.cmd_flow_strokes(GCmd())
         calls = [c[0] for c in order.mock_calls]
@@ -1876,7 +1920,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.printer.lookup_object.side_effect = (
             lambda name, *args: {
                 'extruder': heater, 'pa_adjust': pa,
-                'stepper_enable': self.stepper_enable}[name])
+                'stepper_enable': self.stepper_enable,
+                'gcode_move': self._gcode_move_away()}[name])
         self.board.printer.lookup_objects.return_value = []
         self.board.cmd_flow_strokes(GCmd())
         calls = order.mock_calls
@@ -2345,6 +2390,14 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._preflight = lambda command: ([], [], 1)
         self.board._raise_z = mock.Mock()
         self.board._run = mock.Mock()
+        stats = mock.Mock()
+        stats.get_status.return_value = {'state': 'printing'}
+        gcode_move = mock.Mock()
+        gcode_move.get_status.return_value = {
+            'gcode_position': [120., 80., 1.4, 0.]}
+        objects = {'print_stats': stats, 'gcode_move': gcode_move}
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: objects.get(name, default))
         for params, feeds, accel in (
                 ({}, [6000, 6000, 3000], None),
                 ({'SPEED': 300., 'ACCEL': 20000.}, [18000.] * 3, 20000.)):
@@ -2379,6 +2432,679 @@ class Creator5OffsetTests(unittest.TestCase):
             release.set()
             data, _ = self._saved(zpath)
         self.assertAlmostEqual(data['z_offset_t2'], -0.01)
+
+
+class Creator5PausedPurgeTests(unittest.TestCase):
+    """While a print is paused nothing may move Z: the part is on the bed."""
+
+    setUp = Creator5OffsetTests.setUp
+
+    def _fixture(self, state, position=(276.5, 257., 1.4)):
+        board = self.board
+        stats = mock.Mock()
+        stats.get_status.return_value = {'state': state}
+        heater = mock.Mock()
+        heater.get_status.return_value = {'can_extrude': True}
+        gcode_move = mock.Mock()
+        gcode_move.get_status.return_value = {
+            'homing_origin': (0., 0., 1., 0.),
+            'gcode_position': list(position) + [0.]}
+        toolhead = mock.Mock()
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.return_value = list(position) + [0.]
+        objects = {'print_stats': stats, 'extruder1': heater,
+                   'gcode_move': gcode_move, 'toolhead': toolhead}
+        board.printer.lookup_object.side_effect = (
+            lambda name, default=None: objects.get(name, default))
+        board._preflight = mock.Mock(return_value=([], [], 1))
+        board._with_motion = mock.Mock(
+            side_effect=lambda gcmd, operation, **kw: operation())
+        board.cmd_verify_nozzle_z = mock.Mock()
+        board._raise_z = mock.Mock()
+        board._run = mock.Mock()
+        board.gcode = mock.Mock()
+        board.gcode.create_gcode_command = (
+            lambda cmd, raw, params: dict(params))
+        return board
+
+    def _moves(self):
+        return [c.args[0] for c in self.board._run.call_args_list
+                if c.args[0].startswith('G1')]
+
+    # PAUSE asks for notower's faster trip: SPEED=300 (mm/s) ACCEL=20000
+    FAST_TO_BUCKET = ['G1 X250.0000 F18000', 'G1 Y250.0000 F18000',
+                      'G1 X276.5000 Y257.0000 F18000']
+    SLOW_TO_BUCKET = ['G1 X250.0000 F6000', 'G1 Y250.0000 F6000',
+                      'G1 X276.5000 Y257.0000 F3000']
+
+    def test_paused_purge_never_moves_z(self):
+        board = self._fixture('paused', position=(120., 80., 1.4))
+        board.cmd_purge(GCmd(LENGTH=20.))
+        moves = self._moves()
+        self.assertEqual(moves[:3], self.SLOW_TO_BUCKET)
+        self.assertFalse([m for m in moves if 'Z' in m])
+        board._raise_z.assert_not_called()
+        # The paused print keeps its Z offset: no auto nozzle Z
+        board.cmd_verify_nozzle_z.assert_not_called()
+        self.assertIn('G1 E20.000 F180', moves)
+        self.assertEqual(moves[-1], 'G1 E-5 F1200')
+
+    def test_idle_purge_still_lifts_and_goes_to_purge_z(self):
+        for state in ('standby', 'printing'):
+            with self.subTest(state=state):
+                board = self._fixture(state, position=(120., 80., 1.4))
+                board.cmd_purge(GCmd(LENGTH=20.))
+                self.assertIn('G1 Z8.0000 F600', self._moves())
+                self.assertEqual(self._moves()[:3], self.SLOW_TO_BUCKET)
+                self.assertEqual(board._raise_z.call_count, 3)
+                board.cmd_verify_nozzle_z.assert_called_once()
+
+    def test_paused_move_to_purge_bucket_never_moves_z(self):
+        board = self._fixture('paused', position=(120., 80., 1.4))
+        board.cmd_move_to_purge_bucket(GCmd(SPEED=300., ACCEL=20000.))
+        board._raise_z.assert_not_called()
+        self.assertEqual(self._moves(), self.FAST_TO_BUCKET)
+        self.assertEqual(board._with_motion.call_args.kwargs['accel'], 20000.)
+
+    def test_idle_move_to_purge_bucket_still_lifts(self):
+        board = self._fixture('standby', position=(120., 80., 1.4))
+        board.cmd_move_to_purge_bucket(GCmd())
+        self.assertEqual(board._raise_z.call_count, 2)
+        self.assertEqual(self._moves(), self.SLOW_TO_BUCKET)
+
+    def _xy_moves(self):
+        return [m for m in self._moves() if 'X' in m or 'Y' in m]
+
+    def test_paused_purge_at_the_purge_spot_skips_the_trip(self):
+        # RESUME after a parked pause: no jerk out to prep_approach and back
+        board = self._fixture('paused')
+        board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertEqual(self._xy_moves(), [])
+        self.assertFalse([m for m in self._moves() if 'Z' in m])
+        board._raise_z.assert_not_called()
+        self.assertIn('G1 E20.000 F180', self._moves())
+        self.assertEqual(self._moves()[-1], 'G1 E-5 F1200')
+
+    def test_idle_purge_at_the_purge_spot_skips_the_trip(self):
+        # Heated at the purge spot (C5_MOVE_TO_PURGE_BUCKET), then purged
+        board = self._fixture('standby')
+        board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertEqual(self._xy_moves(), [])
+        self.assertIn('G1 Z8.0000 F600', self._moves())
+        self.assertEqual(board._raise_z.call_count, 3)
+
+    def test_move_to_purge_bucket_at_the_purge_spot_stays(self):
+        for state in ('paused', 'standby'):
+            with self.subTest(state=state):
+                board = self._fixture(state)
+                board.cmd_move_to_purge_bucket(GCmd())
+                self.assertEqual(self._moves(), [])
+
+    def test_near_but_not_at_the_purge_spot_takes_the_full_path(self):
+        board = self._fixture('paused', position=(276., 257., 1.4))
+        board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertEqual(self._moves()[:3], self.SLOW_TO_BUCKET)
+
+    def test_paused_leave_purge_bucket_only_steps_out_along_x(self):
+        # RESUME leaves with notower's exit: straight out along X, no Z
+        board = self._fixture('paused')
+        toolhead = board.printer.lookup_object('toolhead')
+        board.cmd_leave_purge_bucket(GCmd())
+        toolhead.manual_move.assert_called_once_with([271.5, None, None], 50.)
+        self.assertEqual(self._moves(), [])
+        board._raise_z.assert_not_called()
+
+    def test_status_exposes_the_purge_spot_for_macros(self):
+        self.board.attached_tool_from_pins = lambda: 1
+        status = self.board.get_status()
+        self.assertEqual(
+            {k: status[k] for k in ('purge_x', 'purge_y', 'prep_approach_x',
+                                    'prep_approach_y', 'purge_retract',
+                                    'travel_speed')},
+            {'purge_x': 276.5, 'purge_y': 257., 'prep_approach_x': 250.,
+             'prep_approach_y': 250., 'purge_retract': 5.,
+             'travel_speed': 600.})
+
+
+class NarrowOnlyConfig:
+    """getfloat with Klipper's minval/maxval checks, for window settings."""
+
+    def __init__(self, **values):
+        self.values = values
+
+    def getfloat(self, name, default, minval=None, maxval=None, **kwargs):
+        value = self.values.get(name, default)
+        if minval is not None and value < minval:
+            raise RuntimeError('%s must be at least %s' % (name, minval))
+        if maxval is not None and value > maxval:
+            raise RuntimeError('%s must be at most %s' % (name, maxval))
+        return value
+
+
+class Creator5PurgeWipeSettingsTests(unittest.TestCase):
+    """C5_PURGE_WIPE, its switch and its guard. Nothing here moves the head."""
+
+    setUp_board = Creator5OffsetTests.setUp
+    TEST_PAD = dict(X1=263., Y1=251., X2=273., Y2=257.)
+    MOD_PAD = (265.5, 246., 267., 258.)
+
+    def setUp(self):
+        self.setUp_board()
+        board = self.board
+        # T3 sits 1.33 mm further back than the others, to test the Y limit
+        board.measurements = [[15.8, 213.899, 1.4] for _ in range(3)] + [
+            [15.8, 215.229, 1.4]]
+        toolhead = mock.Mock()
+        toolhead.get_status.return_value = {
+            'axis_minimum': (-2., -5., -10., 0.),
+            'axis_maximum': (310., 260., 270., 0.)}
+        self.saved = types.SimpleNamespace(allVariables={})
+        self.objects = {'toolhead': toolhead, 'save_variables': self.saved}
+        board.printer.lookup_object.side_effect = (
+            lambda name, default=None: self.objects.get(name, default))
+        board.gcode = mock.Mock()
+        board.purge_wipe_switch = MODULE.Creator5MiscSwitch(
+            board.printer, board.gcode, 'purge_wipe', False,
+            can_enable=board._purge_wipe_problem)
+
+    def _saved_lines(self):
+        return [c.args[0] for c in
+                self.board.gcode.run_script_from_command.call_args_list]
+
+    def test_switch_is_off_by_default_and_turns_on_with_the_mod_pad(self):
+        switch = self.board.purge_wipe_switch
+        self.board.printer.add_object.assert_called_once_with(
+            'output_pin purge_wipe', switch)
+        self.assertEqual(switch.get_status(0.), {'value': 0.})
+        # Nothing saved: the pad it ships with
+        self.assertEqual(self.board.purge_wipe_corners, self.MOD_PAD)
+        self.assertEqual((self.board.purge_wipe_passes,
+                          self.board.purge_wipe_speed), (25, 4500.))
+        switch.cmd_set(GCmd(VALUE=1))
+        self.assertEqual(switch.get_status(0.), {'value': 1.})
+        self.assertEqual(self._saved_lines(),
+                         ['SAVE_VARIABLE VARIABLE=c5_purge_wipe VALUE=1'])
+        # Off is always allowed
+        command = GCmd(VALUE=0)
+        switch.cmd_set(command)
+        self.assertEqual(command.message, 'Creator 5 purge_wipe disabled')
+
+    def test_switch_refuses_on_when_the_pad_fails_the_guard(self):
+        # Tool offsets that push the mod pad's back edge past Y260
+        self.board.measurements[3][1] = 213.899 + 2.5
+        with self.assertRaisesRegex(RuntimeError, r'^Pad too far back: T3 '
+                                    r'would reach Y260\.5, past Y260\.$'):
+            self.board.purge_wipe_switch.cmd_set(GCmd(VALUE=1))
+        self.assertFalse(self.board.purge_wipe_switch.enabled)
+        self.assertEqual(self._saved_lines(), [])
+
+    def test_switch_refuses_on_when_saved_corners_no_longer_pass(self):
+        self.board.cmd_purge_wipe(GCmd(**self.TEST_PAD))
+        # The purge spot was moved onto the pad after the corners were saved
+        self.board.purge_x, self.board.purge_y = 268., 254.
+        with self.assertRaisesRegex(RuntimeError,
+                                    'Pad too close to the purge spot'):
+            self.board.purge_wipe_switch.cmd_set(GCmd(VALUE=1))
+        self.assertFalse(self.board.purge_wipe_switch.enabled)
+
+    def test_test_pad_is_saved_with_save_variable(self):
+        command = GCmd(**self.TEST_PAD)
+        self.board.cmd_purge_wipe(command)
+        self.assertEqual(self._saved_lines(), [
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_x1 VALUE=263.0',
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_y1 VALUE=251.0',
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_x2 VALUE=273.0',
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_y2 VALUE=257.0'])
+        self.assertEqual(self.board.purge_wipe_corners,
+                         (263., 251., 273., 257.))
+        self.assertIn('Pad: X263 Y251 to X273 Y257 (10 x 6 mm), wipes along X',
+                      command.message)
+        self.assertNotIn('Not wiping', command.message)
+
+    def test_no_arguments_prints_the_values_and_saves_nothing(self):
+        command = GCmd()
+        self.board.cmd_purge_wipe(command)
+        self.assertEqual(command.message.splitlines(), [
+            'Purge wipe: OFF',
+            'Pad: X265.5 Y246 to X267 Y258 (1.5 x 12 mm), wipes along Y',
+            'Passes: 25, speed: 4500 mm/min',
+            'Allowed area: X263-276, Y251 or more (Y246 or more within '
+            'X264-267)'])
+        self.assertEqual(self._saved_lines(), [])
+        self.board.cmd_purge_wipe(GCmd(**self.TEST_PAD))
+        self.board.gcode.run_script_from_command.reset_mock()
+        command = GCmd()
+        self.board.cmd_purge_wipe(command)
+        self.assertEqual(self._saved_lines(), [])
+        self.assertEqual(command.message.splitlines()[1],
+                         'Pad: X263 Y251 to X273 Y257 (10 x 6 mm), '
+                         'wipes along X')
+
+    def test_corners_may_come_in_any_order(self):
+        self.board.cmd_purge_wipe(GCmd(X1=273., Y1=251., X2=263., Y2=257.))
+        self.assertEqual(
+            self.board._purge_wipe_strokes(self.board.purge_wipe_corners, 3),
+            self.board._purge_wipe_strokes((263., 251., 273., 257.), 3))
+
+    def test_one_corner_alone_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, 'Give both pad corners'):
+            self.board.cmd_purge_wipe(GCmd(X1=263., Y1=251.))
+        self.assertEqual(self._saved_lines(), [])
+
+    def test_guard_refuses_unsafe_pads_and_saves_nothing(self):
+        cases = (
+            ((263., 251., 263.5, 257.), r'^Pad too small \(0\.5 x 6 mm\)\. Use '
+                                        'two opposite corners: the pad needs '
+                                        '2 mm or more one way and 1 mm or '
+                                        r'more the other\.$'),
+            ((263., 251., 273., 251.), r'Pad too small \(10 x 0 mm\)'),
+            # Narrow is fine, but not short both ways
+            ((263., 251., 264.5, 252.5), r'Pad too small \(1\.5 x 1\.5 mm\)'),
+            ((262., 251., 270., 257.), r'^Pad too far left: X262 is over the '
+                                       r'bed\. Keep both X corners between 263 '
+                                       r'and 276\.$'),
+            ((265., 251., 277., 257.), r'^Pad too far right: X277 hits the back '
+                                       r'wall\. Keep both X corners between 263 '
+                                       r'and 276\.$'),
+            ((263., 250., 270., 256.), r'^Pad too close to the docks: Y250 hits '
+                                       r'the docked T3\. Keep both Y corners at '
+                                       r'251 or more \(246 or more within '
+                                       r'X264-267\)\.$'),
+            # The mod's strip: only within X264-267, and not past Y246
+            ((264., 245., 266., 257.), r'^Pad too close to the docks: Y245'),
+            ((263., 246., 266., 257.), r'^Pad too close to the docks: Y246'),
+            ((265.5, 246., 267.5, 257.), r'^Pad too close to the docks: Y246'),
+            ((263., 252., 270., 259.), r'^Pad too far back: T3 would reach '
+                                       r'Y260\.33, past Y260\.$'),
+            ((270., 251., 275., 256.), r'^Pad too close to the purge spot '
+                                       r'\(X276\.5 Y257\)\. Keep it 3 mm '
+                                       r'away\.$'),
+        )
+        for corners, message in cases:
+            with self.subTest(corners=corners):
+                self.board.gcode.run_script_from_command.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.board.cmd_purge_wipe(GCmd(**dict(zip(
+                        ('X1', 'Y1', 'X2', 'Y2'), corners))))
+                self.assertEqual(self._saved_lines(), [])
+                self.assertEqual(self.board.purge_wipe_corners, self.MOD_PAD)
+
+    def test_mod_pad_is_accepted(self):
+        for corners in (self.MOD_PAD, (267., 258., 265.5, 246.),
+                        (264., 246., 267., 257.), (264., 246., 266., 250.)):
+            with self.subTest(corners=corners):
+                self.board.cmd_purge_wipe(GCmd(**dict(zip(
+                    ('X1', 'Y1', 'X2', 'Y2'), corners))))
+                self.assertEqual(self.board.purge_wipe_corners, corners)
+        # A narrower window moves the strip with it
+        self.board._read_purge_wipe_window(NarrowOnlyConfig(
+            purge_wipe_min_y=252.))
+        with self.assertRaisesRegex(RuntimeError, r'Y246 hits the docked T3\. '
+                                    r'Keep both Y corners at 252 or more '
+                                    r'\(247 or more within X264-267\)'):
+            self.board.cmd_purge_wipe(GCmd(X1=265.5, Y1=246., X2=267.,
+                                           Y2=258.))
+
+    def test_pad_at_the_window_edges_is_accepted(self):
+        # Y258.67 + T3's 1.33 = Y260, the limit; X263 is the left edge
+        self.board.cmd_purge_wipe(GCmd(X1=263., Y1=251., X2=272., Y2=258.67))
+        self.assertEqual(self.board.purge_wipe_corners,
+                         (263., 251., 272., 258.67))
+
+    def test_guard_checks_the_whole_path_for_every_tool(self):
+        # A narrower X axis: the pad fits, but the purge spot at the start of
+        # the path doesn't
+        self.objects['toolhead'].get_status.return_value = {
+            'axis_minimum': (-2., -5., -10., 0.),
+            'axis_maximum': (276., 260., 270., 0.)}
+        with self.assertRaisesRegex(
+                RuntimeError,
+                r'^Wipe path out of range for T0 at X276\.5 Y257\.$'):
+            self.board.cmd_purge_wipe(GCmd(**self.TEST_PAD))
+        self.assertEqual(self.board.purge_wipe_corners, self.MOD_PAD)
+
+    def test_window_settings_can_narrow_but_not_widen(self):
+        board = self.board
+        board._read_purge_wipe_window(NarrowOnlyConfig())
+        self.assertEqual((board.purge_wipe_min_x, board.purge_wipe_max_x,
+                          board.purge_wipe_min_y), (263., 276., 251.))
+        board._read_purge_wipe_window(NarrowOnlyConfig(
+            purge_wipe_min_x=264., purge_wipe_max_x=275.,
+            purge_wipe_min_y=252.))
+        self.assertEqual((board.purge_wipe_min_x, board.purge_wipe_max_x,
+                          board.purge_wipe_min_y), (264., 275., 252.))
+        for name, value in (('purge_wipe_min_x', 262.),
+                            ('purge_wipe_max_x', 277.),
+                            ('purge_wipe_min_y', 250.)):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(RuntimeError, name):
+                    board._read_purge_wipe_window(
+                        NarrowOnlyConfig(**{name: value}))
+        # A narrowed window applies to saved corners
+        board._read_purge_wipe_window(NarrowOnlyConfig(purge_wipe_min_x=265.))
+        with self.assertRaisesRegex(RuntimeError,
+                                    'Pad too far left: X263 is over the bed. '
+                                    'Keep both X corners between 265 and 276'):
+            board.cmd_purge_wipe(GCmd(**self.TEST_PAD))
+
+    def test_passes_round_up_to_odd_and_speed_saves_alone(self):
+        command = GCmd(PASSES=4, SPEED=3000.)
+        self.board.cmd_purge_wipe(command)
+        self.assertEqual(self._saved_lines(), [
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_passes VALUE=5',
+            'SAVE_VARIABLE VARIABLE=c5_purge_wipe_speed VALUE=3000.0'])
+        self.assertEqual(command.messages[0], 'Passes set to 5 (must be odd).')
+        self.assertEqual((self.board.purge_wipe_passes,
+                          self.board.purge_wipe_speed), (5, 3000.))
+        self.assertEqual(self.board.purge_wipe_corners, self.MOD_PAD)
+
+    def test_test_pad_strokes_cover_the_pad_and_end_nearest_the_purge_spot(self):
+        strokes = self.board._purge_wipe_strokes((263., 251., 273., 257.), 3)
+        self.assertEqual(strokes, [(263., 251.), (273., 251.),
+                                   (273., 254.), (263., 254.),
+                                   (263., 257.), (273., 257.)])
+        # Ends at the pad's corner nearest the purge spot at X276.5 Y257
+        self.assertEqual(strokes[-1], (273., 257.))
+
+    def test_long_pad_along_y_strokes_along_y(self):
+        strokes = self.board._purge_wipe_strokes((264., 251., 268., 257.), 3)
+        self.assertEqual(strokes, [(264., 251.), (264., 257.),
+                                   (266., 257.), (266., 251.),
+                                   (268., 251.), (268., 257.)])
+        # Square pads stroke along X
+        square = self.board._purge_wipe_strokes((263., 251., 269., 257.), 1)
+        self.assertEqual(square, [(263., 254.), (269., 254.)])
+
+    def test_mod_pad_strokes_cover_the_whole_pad(self):
+        strokes = self.board._purge_wipe_strokes(self.MOD_PAD, 25)
+        # 25 strokes along Y, each 1/16 mm further across, X265.5 to X267
+        self.assertEqual(len(strokes), 50)
+        lines = [x for x, _ in strokes[::2]]
+        self.assertEqual(lines, sorted(lines))
+        self.assertEqual((lines[0], lines[-1]), (265.5, 267.))
+        self.assertTrue(all(abs(b - a - 1. / 16.) < 1e-9
+                            for a, b in zip(lines, lines[1:])))
+        # Edge to edge: Y246 to Y258, starting at the end away from the spot
+        self.assertEqual(strokes[:2], [(265.5, 246.), (265.5, 258.)])
+        self.assertEqual(set(y for _, y in strokes), {246., 258.})
+        # Ends at the pad's corner nearest the purge spot
+        self.assertEqual(strokes[-2:], [(267., 246.), (267., 258.)])
+
+    def test_saved_values_load_at_ready(self):
+        self.saved.allVariables.update({
+            'c5_purge_wipe_x1': 263., 'c5_purge_wipe_y1': 251,
+            'c5_purge_wipe_x2': 273., 'c5_purge_wipe_y2': 257.,
+            'c5_purge_wipe_passes': 4, 'c5_purge_wipe_speed': 4000.})
+        self.board._load_purge_wipe()
+        self.assertEqual(self.board.purge_wipe_corners,
+                         (263., 251., 273., 257.))
+        self.assertEqual((self.board.purge_wipe_passes,
+                          self.board.purge_wipe_speed), (5, 4000.))
+
+    def test_partial_or_broken_saved_values_are_ignored(self):
+        self.saved.allVariables.update({
+            'c5_purge_wipe_x1': 263., 'c5_purge_wipe_y1': 251.,
+            'c5_purge_wipe_x2': True, 'c5_purge_wipe_y2': 257.,
+            'c5_purge_wipe_passes': 0, 'c5_purge_wipe_speed': float('nan')})
+        self.board._load_purge_wipe()
+        self.assertEqual(self.board.purge_wipe_corners, self.MOD_PAD)
+        self.assertEqual((self.board.purge_wipe_passes,
+                          self.board.purge_wipe_speed), (25, 4500.))
+
+    def test_status_exposes_the_wipe_settings(self):
+        self.board.attached_tool_from_pins = lambda: 1
+        keys = ('purge_wipe_x1', 'purge_wipe_y1', 'purge_wipe_x2',
+                'purge_wipe_y2', 'purge_wipe_passes', 'purge_wipe_speed',
+                'purge_wipe_min_x', 'purge_wipe_max_x', 'purge_wipe_min_y')
+        status = self.board.get_status()
+        self.assertEqual([status[k] for k in keys],
+                         [265.5, 246., 267., 258., 25, 4500., 263., 276.,
+                          251.])
+        self.board.cmd_purge_wipe(GCmd(**self.TEST_PAD))
+        status = self.board.get_status()
+        self.assertEqual([status[k] for k in keys],
+                         [263., 251., 273., 257., 25, 4500., 263., 276., 251.])
+
+
+class Creator5PurgeWipeMotionTests(unittest.TestCase):
+    """The wipe inside C5_TOOL_PURGE, and C5_PURGE_WIPE_TRACE."""
+
+    setUp_board = Creator5OffsetTests.setUp
+    PAD = (263., 251., 273., 257.)
+    # The test pad: start at the corner away from the purge spot, cover the
+    # whole pad, then back to the purge spot
+    STROKES = ['G1 X263.0000 Y251.0000 F3000', 'G1 X273.0000 Y251.0000 F5000',
+               'G1 X273.0000 Y254.0000 F5000', 'G1 X263.0000 Y254.0000 F5000',
+               'G1 X263.0000 Y257.0000 F5000', 'G1 X273.0000 Y257.0000 F5000',
+               'G1 X276.5000 Y257.0000 F3000']
+    FAN_ON = ['SET_FAN_SPEED FAN=fanM106 SPEED=1', 'G4 P3000']
+    FAN_BACK = 'SET_FAN_SPEED FAN=fanM106 SPEED=0.500'
+
+    def setUp(self):
+        self.setUp_board()
+        self.board.gcode = mock.Mock()
+        self.switch = MODULE.Creator5MiscSwitch(
+            self.board.printer, self.board.gcode, 'purge_wipe', False,
+            can_enable=self.board._purge_wipe_problem)
+
+    def _fixture(self, state, position=(276.5, 257., 5.4), wipe=True, fan=.5,
+                 tool=1):
+        board = self.board
+        stats = mock.Mock()
+        stats.get_status.return_value = {'state': state}
+        heater = mock.Mock()
+        heater.get_status.return_value = {'can_extrude': True}
+        gcode_move = mock.Mock()
+        gcode_move.get_status.return_value = {
+            'homing_origin': (0., 0., 1., 0.),
+            'gcode_position': list(position) + [0.]}
+        toolhead = mock.Mock()
+        self.limits = {'homed_axes': 'xyz',
+                       'axis_minimum': (-2., -5., -10., 0.),
+                       'axis_maximum': (310., 260., 270., 0.)}
+        toolhead.get_status.return_value = self.limits
+        self.objects = {'print_stats': stats, 'extruder1': heater,
+                        'gcode_move': gcode_move, 'toolhead': toolhead}
+        if fan is not None:
+            part_fan = mock.Mock()
+            part_fan.get_status.return_value = {'speed': fan, 'rpm': None}
+            self.objects['fan_generic fanM106'] = part_fan
+        board.printer.lookup_object.side_effect = (
+            lambda name, default=None: self.objects.get(name, default))
+        board._preflight = mock.Mock(return_value=([], [], tool))
+        board._with_motion = lambda gcmd, operation: operation()
+        board.cmd_verify_nozzle_z = mock.Mock()
+        board._raise_z = mock.Mock()
+        board._run = mock.Mock()
+        board.purge_wipe_switch = self.switch
+        board.purge_wipe_corners = self.PAD
+        board.purge_wipe_passes, board.purge_wipe_speed = 3, 5000.
+        self.switch.enabled = wipe
+        return board
+
+    def _lines(self):
+        return [c.args[0] for c in self.board._run.call_args_list]
+
+    def test_switch_off_purges_exactly_as_without_the_wipe(self):
+        for state, position in (('paused', (276.5, 257., 5.4)),
+                                ('paused', (120., 80., 1.4)),
+                                ('standby', (120., 80., 1.4))):
+            with self.subTest(state=state, position=position):
+                board = self._fixture(state, position, wipe=False)
+                off = GCmd(LENGTH=20.)
+                board.cmd_purge(off)
+                lines = self._lines()
+                board = self._fixture(state, position)
+                board.purge_wipe_switch = None   # Kalico before the wipe
+                before = GCmd(LENGTH=20.)
+                board.cmd_purge(before)
+                self.assertEqual(lines, self._lines())
+                self.assertEqual(off.messages, before.messages)
+                self.assertFalse([line for line in lines if 'FAN' in line])
+
+    def test_paused_purge_wipes_after_the_retract(self):
+        board = self._fixture('paused')
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        self.assertEqual(
+            lines[lines.index('G1 E-5 F1200'):],
+            ['G1 E-5 F1200', 'M400'] + self.FAN_ON + self.STROKES
+            + [self.FAN_BACK, 'RESTORE_GCODE_STATE NAME=C5_PURGE_PREP'])
+        # Paused at Z5.4: no Z move at all
+        self.assertFalse([line for line in lines
+                          if line.startswith('G1') and 'Z' in line])
+        board._raise_z.assert_not_called()
+
+    def test_idle_purge_wipes_at_purge_z(self):
+        board = self._fixture('standby', position=(276.5, 257., 8.))
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        self.assertLess(lines.index('G1 Z8.0000 F600'),
+                        lines.index(self.STROKES[0]))
+        self.assertEqual([line for line in lines if 'Z' in line],
+                         ['G1 Z8.0000 F600'])
+        self.assertEqual(lines[-len(self.STROKES) - 2:-2], self.STROKES)
+
+    def test_nozzle_under_2_mm_lowers_the_bed_to_z2_first(self):
+        board = self._fixture('paused', position=(276.5, 257., 1.4))
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        self.assertEqual([line for line in lines if 'Z' in line],
+                         ['G1 Z2.0000 F600'])
+        self.assertEqual(lines.index('G1 Z2.0000 F600'),
+                         lines.index('M400') + 1)
+
+    def test_failed_guard_skips_the_wipe_and_keeps_the_purge(self):
+        board = self._fixture('paused')
+        self.limits['axis_maximum'] = (310., 255., 270., 0.)
+        command = GCmd(LENGTH=20.)
+        board.cmd_purge(command)
+        self.assertIn('Not wiping: Pad too far back: T0 would reach Y257, '
+                      'past Y255.', command.messages)
+        lines = self._lines()
+        self.assertIn('G1 E20.000 F180', lines)
+        self.assertEqual(lines[-3:], ['G1 E-5 F1200', 'M400',
+                                      'RESTORE_GCODE_STATE NAME=C5_PURGE_PREP'])
+
+    def test_status_says_whether_the_last_purge_wiped(self):
+        # RESUME's fan blast reads this after the purge
+        def wiped(**kwargs):
+            board = self._fixture('paused', **kwargs)
+            board.attached_tool_from_pins = lambda: 1
+            board.cmd_purge(GCmd(LENGTH=20.))
+            return board.get_status()['purge_wiped']
+        self.assertFalse(self.board.get_status()['purge_wiped'])
+        self.assertTrue(wiped())
+        # Each purge starts over: off, or the guard failing, is not a wipe
+        self.assertFalse(wiped(wipe=False))
+        self.assertTrue(wiped())
+        self.limits['axis_maximum'] = (310., 255., 270., 0.)
+        self.board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertFalse(self.board.get_status()['purge_wiped'])
+
+    def test_a_failed_wipe_is_not_counted_as_wiped(self):
+        board = self._fixture('paused')
+        board.attached_tool_from_pins = lambda: 1
+        board.purge_wiped = True
+
+        def run(line):
+            if line == self.STROKES[2]:
+                raise RuntimeError('Move out of range')
+        board._run.side_effect = run
+        with self.assertRaises(RuntimeError):
+            board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertFalse(board.get_status()['purge_wiped'])
+
+    def test_fan_comes_back_when_a_stroke_fails(self):
+        board = self._fixture('paused')
+
+        def run(line):
+            if line == self.STROKES[2]:
+                raise RuntimeError('Move out of range')
+        board._run.side_effect = run
+        with self.assertRaisesRegex(RuntimeError, 'Move out of range'):
+            board.cmd_purge(GCmd(LENGTH=20.))
+        self.assertEqual(self._lines()[-2:], [
+            self.FAN_BACK, 'RESTORE_GCODE_STATE NAME=C5_PURGE_PREP'])
+
+    def test_without_the_part_fan_it_still_wipes(self):
+        board = self._fixture('paused', fan=None)
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        self.assertFalse([line for line in lines if 'FAN' in line])
+        self.assertEqual(lines[-len(self.STROKES) - 1:-1], self.STROKES)
+
+    def test_trace_runs_the_whole_trip_slowly_with_no_purge_or_fan(self):
+        # The switch may be off: the trace is how a pad is checked first.
+        # No Z move: the bed only goes down (_raise_z, to safe_z), never up
+        # to purge_z.
+        board = self._fixture('standby', position=(120., 80., 8.), wipe=False)
+        toolhead = self.objects['toolhead']
+        # Where the carriage is when it leaves: back at the purge spot
+        toolhead.get_position.return_value = [276.5, 257., 8., 0.]
+        command = GCmd()
+        board.cmd_purge_wipe_trace(command)
+        # Out of the bucket like any other purge: 5 mm along X first
+        toolhead.manual_move.assert_called_once_with([271.5, None, None], 50.)
+        slow = [line.rsplit(' F', 1)[0] + ' F600' for line in self.STROKES]
+        self.assertEqual(self._lines(), [
+            'SAVE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE', 'G90',
+            'G1 X250.0000 F6000', 'G1 Y250.0000 F6000',
+            'G1 X276.5000 Y257.0000 F3000'] + slow + [
+            'G1 X250.0000 Y250.0000 F6000',
+            'RESTORE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE'])
+        self.assertEqual(board._raise_z.call_count, 3)
+        self.assertEqual(command.messages,
+                         ['Tracing the wipe path slowly, no purge'])
+
+    def test_trace_refuses_and_does_not_move(self):
+        cases = (
+            (dict(state='printing'), 'Not while printing.'),
+            (dict(state='paused'), 'Not while printing.'),
+            (dict(state='standby', tool=None), 'Pick up a tool first.'),
+            (dict(state='standby', pad=(270., 251., 275., 256.)),
+             'Pad too close to the purge spot (X276.5 Y257). Keep it 3 mm '
+             'away.'),
+        )
+        for case, message in cases:
+            with self.subTest(**case):
+                case = dict(case)
+                pad = case.pop('pad', self.PAD)
+                board = self._fixture(position=(120., 80., 8.), **case)
+                board.purge_wipe_corners = pad
+                with self.assertRaises(RuntimeError) as caught:
+                    board.cmd_purge_wipe_trace(GCmd())
+                self.assertEqual(str(caught.exception), message)
+                board._run.assert_not_called()
+
+    def test_mod_pad_goes_in_down_x264_and_ends_at_the_purge_spot(self):
+        # Through Y251 (the measured area), never across to the strip
+        board = self._fixture('paused')
+        board.purge_wipe_corners = (264., 246., 266., 257.)
+        board.purge_wipe_passes, board.purge_wipe_speed = 25, 4500.
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        moves = lines[lines.index('G4 P3000') + 1:-2]
+        self.assertEqual(moves[:3], ['G1 X264.0000 Y251.0000 F3000',
+                                     'G1 X264.0000 Y246.0000 F3000',
+                                     'G1 X264.0000 Y257.0000 F4500'])
+        # In, 50 points for 25 strokes, back to the purge spot
+        self.assertEqual(len(moves), 52)
+        self.assertEqual(moves[-2:], ['G1 X266.0000 Y257.0000 F4500',
+                                      'G1 X276.5000 Y257.0000 F3000'])
+        self.assertEqual(lines[-2:], [self.FAN_BACK,
+                                      'RESTORE_GCODE_STATE NAME=C5_PURGE_PREP'])
+
+    def test_strip_pad_that_ends_in_the_strip_comes_back_up_x265(self):
+        board = self._fixture('paused')
+        board.purge_wipe_corners = (264., 246., 266., 250.)
+        board.purge_wipe_passes = 1
+        board.cmd_purge(GCmd(LENGTH=20.))
+        lines = self._lines()
+        self.assertEqual(lines[lines.index('G4 P3000') + 1:-2], [
+            'G1 X265.0000 Y251.0000 F3000', 'G1 X265.0000 Y246.0000 F3000',
+            'G1 X265.0000 Y250.0000 F5000', 'G1 X265.0000 Y251.0000 F5000',
+            'G1 X276.5000 Y257.0000 F3000'])
 
 
 if __name__ == '__main__':

@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import tempfile
+from .probe import ProbingContext
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -32,16 +33,56 @@ HOLDER_REFERENCE_Y_PITCH = 50.
 SWITCH_POLL_MS = 50
 # Longest single extrude of a purge (max_extrude_only_distance is 500)
 PURGE_CHUNK_MM = 100.
+# Every purge ends with this retract; RESUME primes it back before printing
+PURGE_RETRACT_MM = 5.
+# Where a purge wipe pad may sit (G-code X/Y), measured on a Creator 5 by
+# jogging, 0.5 mm in from where the head touches something: left of X262.5
+# the head is over the bed, right of X276.5 it hits the back wall, below
+# Y250.5 it hits the docked T3. Configs may only narrow this.
+PURGE_WIPE_MIN_X = 263.
+PURGE_WIPE_MAX_X = 276.
+PURGE_WIPE_MIN_Y = 251.
+# A strip further forward, for a Creator 5 wiper mod that wipes along X265
+# from Y246 to Y256: between X264 and X267 the nozzle may go to Y246 (checked
+# here by hand: X264, X265 and X266 from Y246 to Y257, X267 from Y246 to
+# Y258.5). It moves with purge_wipe_min_y when a config narrows that.
+PURGE_WIPE_STRIP_MIN_X = 264.
+PURGE_WIPE_STRIP_MAX_X = 267.
+PURGE_WIPE_STRIP_MIN_Y = 246.
+# The pad it ships with: that mod's pad as measured on a Creator 5, (x1, y1,
+# x2, y2) in G-code X/Y. Its 25 strokes (the mod does 24) cover the whole
+# pad: along Y from Y246 to Y258, stepping across from X265.5 to X267.
+PURGE_WIPE_PAD = (265.5, 246., 267., 258.)
+# Smallest pad: its long side, its short side (the mod's pad is narrow), and
+# how far the pad stays from the purge spot so the purge strand misses it
+PURGE_WIPE_MIN_SIZE = 2.
+PURGE_WIPE_MIN_WIDTH = 1.
+PURGE_WIPE_PURGE_GAP = 3.
+PURGE_WIPE_PASSES = 25
+PURGE_WIPE_SPEED = 4500.    # mm/min, like G-code F
+PURGE_WIPE_MIN_Z = 2.      # G-code Z: closer than this, lower the bed first
+PURGE_WIPE_FAN = 'fanM106'  # part fan, full for a moment before the strokes
+PURGE_WIPE_FAN_SECONDS = 3.
+PURGE_WIPE_TRACE_SPEED = 600.  # mm/min, slow enough to watch
+PURGE_WIPE_CORNERS = ('x1', 'y1', 'x2', 'y2')
+
+
+def _mm(value):
+    # 263.0 -> '263', 257.67 -> '257.67'
+    return ('%.2f' % value).rstrip('0').rstrip('.')
 
 
 class Creator5MiscSwitch:
-    def __init__(self, printer, gcode, name, enabled, on_change=None):
+    def __init__(self, printer, gcode, name, enabled, on_change=None,
+                 can_enable=None):
         self.printer = printer
         self.gcode = gcode
         self.name = name
         self.saved_key = 'c5_' + name
         self.enabled = bool(enabled)
         self.on_change = on_change
+        # Returns why the switch can't be turned on now, or None
+        self.can_enable = can_enable
         printer.add_object('output_pin ' + name, self)
         printer.register_event_handler('klippy:ready', self._handle_ready)
         gcode.register_mux_command('SET_PIN', 'PIN',
@@ -72,7 +113,12 @@ class Creator5MiscSwitch:
         return {'value': float(self.enabled)}
 
     def cmd_set(self, gcmd):
-        self.set_enabled(gcmd.get_float('VALUE', 0., minval=0., maxval=1.) > 0.)
+        enable = gcmd.get_float('VALUE', 0., minval=0., maxval=1.) > 0.
+        if enable and self.can_enable is not None:
+            reason = self.can_enable()
+            if reason:
+                raise gcmd.error(reason)
+        self.set_enabled(enable)
         gcmd.respond_info('Creator 5 %s %s' % (
             self.name, 'enabled' if self.enabled else 'disabled'))
 
@@ -87,6 +133,22 @@ class Creator5Toolchanger:
     persist_babystep = False
     _applied_z = None
     _zoffset_writer = None
+    # (label, host time) at each point a toolchange waits on motion
+    _tc_marks = None
+    # The toolhead start delay to put back once AFC's return move after a
+    # change has started (see _with_motion)
+    _pending_start_delay = None
+    # Purge wipe settings; saved values are loaded at klippy:ready
+    purge_wipe_switch = None
+    purge_wipe_corners = PURGE_WIPE_PAD   # (x1, y1, x2, y2), G-code X/Y
+    purge_wipe_passes = PURGE_WIPE_PASSES
+    purge_wipe_speed = PURGE_WIPE_SPEED
+    purge_wipe_min_x = PURGE_WIPE_MIN_X
+    purge_wipe_max_x = PURGE_WIPE_MAX_X
+    purge_wipe_min_y = PURGE_WIPE_MIN_Y
+    # True when the last C5_TOOL_PURGE wiped on the pad (RESUME's fan blast
+    # skips then: the wipe ran the fan itself)
+    purge_wiped = False
 
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -203,8 +265,9 @@ class Creator5Toolchanger:
                                                maxval=256.)
         self.dock_approach_speed = config.getfloat(
             'dock_approach_speed', 20., above=0.)
+        # The last dock_predock_offset mm into a dock run at dock_approach_speed
         self.dock_predock_offset = config.getfloat(
-            'dock_predock_offset', 20., above=10.)
+            'dock_predock_offset', 20., above=0.)
         self.pickup_predock_speed = config.getfloat(
             'pickup_predock_speed', 40., above=0.)
         self.pickup_latch_speed = config.getfloat(
@@ -234,6 +297,12 @@ class Creator5Toolchanger:
                                               minval=0)
         self.toolchange_sensor_settle_ms = config.getint(
             'toolchange_sensor_settle_ms', 150, minval=0)
+        # Lead time for the first move after each stop-and-check in a
+        # toolchange (the toolhead default is 0.25 s); a change has about six.
+        self.toolchange_start_delay = config.getfloat(
+            'toolchange_start_delay', 0.1, above=0., maxval=0.25)
+        self.printer.register_event_handler('toolhead:sync_print_time',
+                                            self._handle_sync_print_time)
         # A head braking into its holder can bounce, or reach the dock and
         # mount switches a little after the move ends. Stock polls for about
         # a second and approaches up to three times before giving up; the
@@ -248,6 +317,11 @@ class Creator5Toolchanger:
         # the switch still sees filament this much later (a runout tail can be
         # between the wheel and the switch when the wheel stops)
         self.clog_confirm_ms = config.getint('clog_confirm_ms', 1000, minval=0)
+        # When every approach fails, X/Y may have lost steps: back out,
+        # move Z by dock_rehome_z (relative), G28 X Y, and dock once more
+        # before giving up.
+        self.dock_rehome = config.getboolean('dock_rehome', True)
+        self.dock_rehome_z = config.getfloat('dock_rehome_z', 2.)
         # A lock that turns without catching the head leaves it in its holder
         # when the carriage pulls back; grab it again this many times. Unlike
         # stock, which re-approaches until the mount switch closes and then
@@ -306,6 +380,7 @@ class Creator5Toolchanger:
         self.flow_sweep_x = config.getfloat('flow_sweep_x', 4.5,
                                             minval=4., maxval=12.)
         self._validate_purge_envelope(config.error)
+        self._read_purge_wipe_window(config)
         self.flow_test_accel = config.getfloat('flow_test_accel', 5000.,
                                                above=0., maxval=5000.)
         self.flow_slow_speed = config.getfloat('flow_slow_speed', 18.,
@@ -359,6 +434,12 @@ class Creator5Toolchanger:
         self.park_carriage_on_end_switch = Creator5MiscSwitch(
             self.printer, self.gcode, 'park_carriage_on_end',
             config.getboolean('park_carriage_on_end_default', False))
+        # Wipe the nozzle on a pad beside the purge spot after each purge.
+        # It can't be turned on while the pad fails the guard.
+        self.purge_wipe_switch = Creator5MiscSwitch(
+            self.printer, self.gcode, 'purge_wipe',
+            config.getboolean('purge_wipe_default', False),
+            can_enable=self._purge_wipe_problem)
         self.quiet_mode_switch = Creator5MiscSwitch(
             self.printer, self.gcode, 'quiet_mode',
             config.getboolean('quiet_mode_default', False))
@@ -385,6 +466,8 @@ class Creator5Toolchanger:
             ('C5_CLEAR_NEED_PURGE', self.cmd_clear_need_purge),
             ('C5_MOVE_TO_PURGE_BUCKET', self.cmd_move_to_purge_bucket),
             ('C5_LEAVE_PURGE_BUCKET', self.cmd_leave_purge_bucket),
+            ('C5_PURGE_WIPE', self.cmd_purge_wipe),
+            ('C5_PURGE_WIPE_TRACE', self.cmd_purge_wipe_trace),
             ('C5_CHECK_BUILD_PLATE', self.cmd_check_build_plate),
             ('C5_OFFSET_WIZARD', self.cmd_offset_wizard),
             ('C5_BED_SOAK', self.cmd_bed_soak),
@@ -463,6 +546,7 @@ class Creator5Toolchanger:
             if stepper is not None and stepper.config_pa > 0.:
                 self._tool_pa_memory[name] = (
                     stepper.config_pa, stepper.config_smooth_time)
+        self._load_purge_wipe()
 
     def cmd_flow_on(self, gcmd):
         self.flow_switch.set_enabled(True)
@@ -1054,6 +1138,11 @@ class Creator5Toolchanger:
             raise self._sensor_error(gcmd, 'Missing gcode_button %s' % name)
         return obj.get_status().get('state') == 'PRESSED'
 
+    def _mark(self, label):
+        if self._tc_marks is not None:
+            self._tc_marks.append(
+                (label, self.printer.get_reactor().monotonic()))
+
     def _sensor_error(self, gcmd, message):
         if gcmd is not None:
             return gcmd.error(message)
@@ -1275,9 +1364,17 @@ class Creator5Toolchanger:
                        feed=self.offset_calibration_lift_speed * 60.)
             self._run('M400')
 
-    def _move_to_prep_bucket(self, feed=None):
+    # The trip from the print area into the purge spot, via
+    # prep_approach_x/y in G-code (tool offset) coordinates. feed: the
+    # faster trip notower and PAUSE ask for with SPEED=.
+    def _move_to_prep_bucket(self, feed=None, raise_z=True):
         # Travel inboard before entering the rear-right preparation area.
-        self._raise_z()
+        if raise_z:
+            self._raise_z()
+        if self._at_purge_spot():
+            # Already parked there (paused, or heating before this purge):
+            # going out to prep_approach and back in is only a jerk.
+            return
         self._move(x=self.prep_approach_x, feed=feed or 6000, machine=False)
         self._move(y=self.prep_approach_y, feed=feed or 6000, machine=False)
         self._move(x=self.purge_x, y=self.purge_y,
@@ -1300,6 +1397,19 @@ class Creator5Toolchanger:
         if 'x' in homed and 'y' in homed:
             self._leave_bucket()
 
+    def _at_purge_spot(self):
+        # G-code position, the same coordinates the bucket moves use
+        pos = self.printer.lookup_object('gcode_move').get_status()[
+            'gcode_position']
+        return (abs(pos[0] - self.purge_x) < .01
+                and abs(pos[1] - self.purge_y) < .01)
+
+    def _print_paused(self):
+        # Paused with a part on the bed: Z must stay where the print left it.
+        stats = self.printer.lookup_object('print_stats', None)
+        return stats is not None and stats.get_status(
+            self.printer.get_reactor().monotonic())['state'] == 'paused'
+
     def _validate_purge_envelope(self, error):
         if (not all(math.isfinite(value) for value in (
                 self.purge_x, self.purge_y, self.flow_sweep_x,
@@ -1307,12 +1417,322 @@ class Creator5Toolchanger:
                 or self.purge_x + self.flow_sweep_x / 2. > self.purge_max_x):
             raise error('Purge/flow X path exceeds purge_max_x')
 
+    def _read_purge_wipe_window(self, config):
+        # Where a wipe pad may sit (G-code X/Y): narrower only, never wider
+        self.purge_wipe_min_x = config.getfloat(
+            'purge_wipe_min_x', PURGE_WIPE_MIN_X, minval=PURGE_WIPE_MIN_X)
+        self.purge_wipe_max_x = config.getfloat(
+            'purge_wipe_max_x', PURGE_WIPE_MAX_X, maxval=PURGE_WIPE_MAX_X,
+            minval=self.purge_wipe_min_x + PURGE_WIPE_MIN_SIZE)
+        self.purge_wipe_min_y = config.getfloat(
+            'purge_wipe_min_y', PURGE_WIPE_MIN_Y, minval=PURGE_WIPE_MIN_Y)
+
+    def _load_purge_wipe(self):
+        saved = self.printer.lookup_object('save_variables', None)
+        if saved is None:
+            return
+        values = saved.allVariables
+
+        def number(key):
+            value = values.get('c5_purge_wipe_' + key)
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value)):
+                return value
+            return None
+        corners = [number(key) for key in PURGE_WIPE_CORNERS]
+        if None not in corners:
+            self.purge_wipe_corners = tuple(float(v) for v in corners)
+        passes = number('passes')
+        if passes is not None and passes >= 1:
+            self.purge_wipe_passes = int(math.ceil(passes)) | 1
+        speed = number('speed')
+        if speed is not None and speed > 0.:
+            self.purge_wipe_speed = float(speed)
+
+    def _tool_xy_offsets(self):
+        # G-code X/Y + offset = carriage X/Y, as _apply_offsets sets it
+        return [tuple(self.measurements[tool][axis]
+                      - self.measurements[0][axis] for axis in range(2))
+                for tool in range(4)]
+
+    def _purge_wipe_strokes(self, corners, passes):
+        # Nozzle points on the pad, in order. Strokes run along the long side
+        # (X on a square pad) from edge to edge, and step across the short
+        # side from edge to edge, so they cover the whole pad. Both start at
+        # the side farther from the purge spot, so with an odd count the last
+        # stroke ends at the pad's corner nearest it.
+        low = [min(corners[0], corners[2]), min(corners[1], corners[3])]
+        high = [max(corners[0], corners[2]), max(corners[1], corners[3])]
+        along = 0 if high[0] - low[0] >= high[1] - low[1] else 1
+        across = 1 - along
+        spot = (self.purge_x, self.purge_y)
+
+        def far_then_near(axis):
+            a = low[axis]
+            b = high[axis]
+            if abs(spot[axis] - a) >= abs(spot[axis] - b):
+                return a, b
+            return b, a
+        start, finish = far_then_near(along)
+        first, last = far_then_near(across)
+        points = []
+        for stroke in range(passes):
+            share = stroke / (passes - 1.) if passes > 1 else .5
+            line = first + (last - first) * share
+            ends = (start, finish) if stroke % 2 == 0 else (finish, start)
+            for end in ends:
+                point = [0., 0.]
+                point[along] = end
+                point[across] = line
+                # Never repeat the point the head is already at
+                if not points or points[-1] != tuple(point):
+                    points.append(tuple(point))
+        return points
+
+    def _purge_wipe_problem(self, corners=None, passes=None):
+        # Why the pad at these corners can't be wiped, or None. Runs when
+        # the corners are saved, when the switch goes on and before a wipe.
+        if corners is None:
+            corners = self.purge_wipe_corners
+        if passes is None:
+            passes = self.purge_wipe_passes
+        if not all(math.isfinite(value) for value in corners):
+            return 'Pad corners must be numbers.'
+        low_x, high_x = sorted((corners[0], corners[2]))
+        low_y, high_y = sorted((corners[1], corners[3]))
+        short_side, long_side = sorted((high_x - low_x, high_y - low_y))
+        if (long_side < PURGE_WIPE_MIN_SIZE
+                or short_side < PURGE_WIPE_MIN_WIDTH):
+            return ('Pad too small (%s x %s mm). Use two opposite corners: '
+                    'the pad needs %s mm or more one way and %s mm or more '
+                    'the other.'
+                    % (_mm(high_x - low_x), _mm(high_y - low_y),
+                       _mm(PURGE_WIPE_MIN_SIZE), _mm(PURGE_WIPE_MIN_WIDTH)))
+        x_range = ('Keep both X corners between %s and %s.'
+                   % (_mm(self.purge_wipe_min_x), _mm(self.purge_wipe_max_x)))
+        if low_x < self.purge_wipe_min_x:
+            return ('Pad too far left: X%s is over the bed. %s'
+                    % (_mm(low_x), x_range))
+        if high_x > self.purge_wipe_max_x:
+            return ('Pad too far right: X%s hits the back wall. %s'
+                    % (_mm(high_x), x_range))
+        strip = self._purge_wipe_strip_limits()
+        in_strip = (strip is not None and strip[0] <= low_x
+                    and high_x <= strip[1])
+        if low_y < (strip[2] if in_strip else self.purge_wipe_min_y):
+            hint = ('' if strip is None else ' (%s or more within X%s-%s)'
+                    % (_mm(strip[2]), _mm(strip[0]), _mm(strip[1])))
+            return ('Pad too close to the docks: Y%s hits the docked T3. '
+                    'Keep both Y corners at %s or more%s.'
+                    % (_mm(low_y), _mm(self.purge_wipe_min_y), hint))
+        offsets = self._tool_xy_offsets()
+        toolhead = self.printer.lookup_object('toolhead')
+        status = toolhead.get_status(self.printer.get_reactor().monotonic())
+        limit_min = status['axis_minimum']
+        limit_max = status['axis_maximum']
+        for tool, (_, offset_y) in enumerate(offsets):
+            if high_y + offset_y > limit_max[1] + 1e-6:
+                return ('Pad too far back: T%d would reach Y%s, past Y%s.'
+                        % (tool, _mm(high_y + offset_y), _mm(limit_max[1])))
+        # Closest point of the pad to the purge spot
+        gap = math.hypot(self.purge_x - min(max(self.purge_x, low_x), high_x),
+                         self.purge_y - min(max(self.purge_y, low_y), high_y))
+        if gap < PURGE_WIPE_PURGE_GAP:
+            return ('Pad too close to the purge spot (X%s Y%s). Keep it %s mm '
+                    'away.' % (_mm(self.purge_x), _mm(self.purge_y),
+                               _mm(PURGE_WIPE_PURGE_GAP)))
+        # The whole trip: purge spot, the strokes, back to the purge spot,
+        # then out of the bucket like any other purge: purge_exit_x along X
+        # (C5_LEAVE_PURGE_BUCKET), then to the approach point. Moves are
+        # straight lines, so with every point on the pad, every leg stays on
+        # the pad or between the purge spot, the pad and the approach point.
+        strokes = self._purge_wipe_strokes(corners, passes)
+        spot = (self.purge_x, self.purge_y)
+        leave = ([(self.purge_x - self.purge_exit_x, self.purge_y)]
+                 if self.purge_exit_x > 0. else [])
+        path = ([spot] + strokes + [spot] + leave
+                + [(self.prep_approach_x, self.prep_approach_y)])
+        for x, y in strokes:
+            if not (low_x <= x <= high_x and low_y <= y <= high_y):
+                return 'Wipe stroke at X%s Y%s is off the pad.' % (_mm(x),
+                                                                   _mm(y))
+        for x, y in path:
+            for tool, (offset_x, offset_y) in enumerate(offsets):
+                for axis, value in ((0, x + offset_x), (1, y + offset_y)):
+                    if not (limit_min[axis] - 1e-6 <= value
+                            <= limit_max[axis] + 1e-6):
+                        return ('Wipe path out of range for T%d at X%s Y%s.'
+                                % (tool, _mm(x), _mm(y)))
+        return None
+
+    def _purge_wipe_summary(self):
+        lines = ['Purge wipe: %s' % (
+            'ON' if self.purge_wipe_switch.enabled else 'OFF')]
+        corners = self.purge_wipe_corners
+        size_x = abs(corners[2] - corners[0])
+        size_y = abs(corners[3] - corners[1])
+        lines.append('Pad: X%s Y%s to X%s Y%s (%s x %s mm), wipes along %s'
+                     % (_mm(corners[0]), _mm(corners[1]), _mm(corners[2]),
+                        _mm(corners[3]), _mm(size_x), _mm(size_y),
+                        'X' if size_x >= size_y else 'Y'))
+        lines.append('Passes: %d, speed: %s mm/min'
+                     % (self.purge_wipe_passes, _mm(self.purge_wipe_speed)))
+        strip = self._purge_wipe_strip_limits()
+        lines.append('Allowed area: X%s-%s, Y%s or more%s'
+                     % (_mm(self.purge_wipe_min_x), _mm(self.purge_wipe_max_x),
+                        _mm(self.purge_wipe_min_y),
+                        '' if strip is None else
+                        ' (Y%s or more within X%s-%s)'
+                        % (_mm(strip[2]), _mm(strip[0]), _mm(strip[1]))))
+        problem = self._purge_wipe_problem()
+        if problem:
+            lines.append('Not wiping: %s' % problem)
+        return '\n'.join(lines)
+
+    def cmd_purge_wipe(self, gcmd):
+        corners = [gcmd.get_float(key.upper(), None)
+                   for key in PURGE_WIPE_CORNERS]
+        passes = gcmd.get_int('PASSES', None, minval=1, maxval=25)
+        speed = gcmd.get_float('SPEED', None, minval=300., maxval=12000.)
+        given = [value is not None for value in corners]
+        if any(given) and not all(given):
+            raise gcmd.error('Give both pad corners: X1= Y1= X2= Y2=')
+        if not any(given) and passes is None and speed is None:
+            gcmd.respond_info(self._purge_wipe_summary())
+            return
+        rounded = None
+        if passes is not None and passes % 2 == 0:
+            rounded = passes
+            passes += 1
+        new_passes = self.purge_wipe_passes if passes is None else passes
+        if all(given):
+            corners = tuple(float(value) for value in corners)
+            problem = self._purge_wipe_problem(corners, new_passes)
+            if problem:
+                raise gcmd.error(problem)
+        values = []
+        if all(given):
+            values.extend(zip(PURGE_WIPE_CORNERS, corners))
+        if passes is not None:
+            values.append(('passes', passes))
+        if speed is not None:
+            values.append(('speed', float(speed)))
+        if self.printer.lookup_object('save_variables', None) is not None:
+            for key, value in values:
+                self.gcode.run_script_from_command(
+                    'SAVE_VARIABLE VARIABLE=c5_purge_wipe_%s VALUE=%r'
+                    % (key, value))
+        if all(given):
+            self.purge_wipe_corners = corners
+        if passes is not None:
+            self.purge_wipe_passes = passes
+        if speed is not None:
+            self.purge_wipe_speed = float(speed)
+        if rounded is not None:
+            gcmd.respond_info('Passes set to %d (must be odd).' % passes)
+        gcmd.respond_info(self._purge_wipe_summary())
+
+    def _purge_wipe(self, speed, fan=True):
+        # From the purge spot over the whole pad and back to the purge spot,
+        # so the head leaves from there as after any purge. The caller is at
+        # the purge spot and the guard has passed. X/Y only, except lowering
+        # the bed to Z2 when the nozzle is closer.
+        strokes = self._purge_wipe_strokes(self.purge_wipe_corners,
+                                           self.purge_wipe_passes)
+        z = self.printer.lookup_object('gcode_move').get_status()[
+            'gcode_position'][2]
+        if z < PURGE_WIPE_MIN_Z:
+            self._move(z=PURGE_WIPE_MIN_Z, feed=600, machine=False)
+        part_fan = None
+        if fan:
+            part_fan = self.printer.lookup_object(
+                'fan_generic ' + PURGE_WIPE_FAN, None)
+        restore = None
+        if part_fan is not None:
+            restore = part_fan.get_status(
+                self.printer.get_reactor().monotonic())['speed']
+        try:
+            if restore is not None:
+                # Hardens the purged strand so the pad can knock it off
+                self._run('SET_FAN_SPEED FAN=%s SPEED=1' % PURGE_WIPE_FAN)
+                self._run('G4 P%d' % (PURGE_WIPE_FAN_SECONDS * 1000))
+            # Into the pad no faster than the hop into the purge spot. A pad
+            # in the forward strip is reached through the measured area:
+            # straight down its X from Y min_y, not across to it
+            x, y = strokes[0]
+            front = self.purge_wipe_min_y
+            if y < front:
+                self._move(x=x, y=front, feed=min(speed, 3000.),
+                           machine=False)
+            self._move(x=x, y=y, feed=min(speed, 3000.), machine=False)
+            for x, y in strokes[1:]:
+                self._move(x=x, y=y, feed=speed, machine=False)
+            # Out of the strip the same way, then back to the purge spot no
+            # faster than the hop into it
+            if y < front:
+                self._move(x=x, y=front, feed=speed, machine=False)
+            self._move(x=self.purge_x, y=self.purge_y, feed=min(speed, 3000.),
+                       machine=False)
+        finally:
+            if restore is not None:
+                self._run('SET_FAN_SPEED FAN=%s SPEED=%.3f'
+                          % (PURGE_WIPE_FAN, restore))
+
+    def _refuse_while_printing(self, gcmd):
+        stats = self.printer.lookup_object('print_stats', None)
+        if stats is not None and stats.get_status(
+                self.printer.get_reactor().monotonic())['state'] in (
+                    'printing', 'paused'):
+            raise gcmd.error('Not while printing.')
+
+    def cmd_purge_wipe_trace(self, gcmd):
+        # The whole wipe trip, slowly, with no purge and no fan, to watch
+        # where the strokes go. The nozzle may be cold. The bed only goes
+        # down (to safe_z if it is closer): the pad is on the frame, so the
+        # bed height changes nothing. Then out to the approach point like
+        # the bucket trip.
+        dock, grab, attached = self._preflight(gcmd)
+        if attached is None:
+            raise gcmd.error('Pick up a tool first.')
+        self._refuse_while_printing(gcmd)
+        problem = self._purge_wipe_problem()
+        if problem:
+            raise gcmd.error(problem)
+
+        def trace():
+            self._run('SAVE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE')
+            self._raise_z()
+            try:
+                self._run('G90')
+                self._move_to_prep_bucket()
+                self._purge_wipe(PURGE_WIPE_TRACE_SPEED, fan=False)
+                self._raise_z()
+                # Out of the bucket like any other purge
+                self._leave_bucket()
+                self._move(x=self.prep_approach_x, y=self.prep_approach_y,
+                           feed=6000, machine=False)
+            finally:
+                self._run('RESTORE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE')
+        gcmd.respond_info('Tracing the wipe path slowly, no purge')
+        self._with_motion(gcmd, trace)
+
+    def _purge_wipe_strip_limits(self):
+        # The forward strip in front of the window: (lo_x, hi_x, lo_y), kept
+        # inside the window's X. None if it is too narrow for a pad.
+        lo_x = max(PURGE_WIPE_STRIP_MIN_X, self.purge_wipe_min_x)
+        hi_x = min(PURGE_WIPE_STRIP_MAX_X, self.purge_wipe_max_x)
+        if hi_x - lo_x < PURGE_WIPE_MIN_WIDTH - 1e-6:
+            return None
+        return (lo_x, hi_x, self.purge_wipe_min_y
+                - (PURGE_WIPE_MIN_Y - PURGE_WIPE_STRIP_MIN_Y))
+
     def _verify(self, gcmd, expected, parked=None, grab=None):
         # grab is (attempt, attempts) for a pickup. A missed grab (every head
         # still docked) returns None before the last attempt so the caller
         # can grab again, and fails with heaters off on the last one.
         try:
             self._run('M400')
+            self._mark('m400')
             self._pause_ms(self.toolchange_sensor_settle_ms)
             dock, _, attached = self._sensor_state(gcmd)
             # Must come first: a head neither docked nor attached fails here,
@@ -1374,6 +1794,62 @@ class Creator5Toolchanger:
             self.dock_seat_timeout_ms)
         return seated, mounted, poll
 
+    def _approach_dock(self, gcmd, tool, x, y, clear_feed, approach_feed,
+                       approaches):
+        # Returns the (dock, mount) switch states after the last approach.
+        self._travel_to_lane(y, clear_feed)
+        self._move(x=x - self.dock_predock_offset, feed=clear_feed)
+        # Release only with the head seated in its holder and the carriage at
+        # the mount. After lost steps the dock position is wrong, and an
+        # unchecked release dropped the head; keep it locked on instead.
+        for attempt in range(approaches):
+            feed = approach_feed
+            if attempt:
+                # The head is still latched: back it out and approach again.
+                feed = self.dock_retry_speed * 60.
+                self._move(x=x - 10., feed=feed)
+            self._move(x=x, feed=feed)
+            self._run('M400')
+            self._pause_ms(self.toolchange_sensor_settle_ms)
+            seated, mounted, polls = self._wait_dock_seated(gcmd, tool)
+            self._mark('dock seated')
+            if seated and mounted:
+                # Near misses are the evidence for a late-seating head; a
+                # first-read dock stays silent.
+                if attempt or polls:
+                    gcmd.respond_info(
+                        'T%d dock seated after %d ms (approach %d of %d)' % (
+                            tool, polls * SWITCH_POLL_MS, attempt + 1,
+                            approaches))
+                break
+            if attempt + 1 < approaches:
+                gcmd.respond_info(
+                    'T%d not seated after approach %d of %d (dock sensor %s, '
+                    'mount sensor %s); backing out to retry' % (
+                        tool, attempt + 1, approaches,
+                        'closed' if seated else 'open',
+                        'closed' if mounted else 'open'))
+        return seated, mounted
+
+    def _rehome_xy_for_dock(self, gcmd, tool, x, approaches):
+        # The head is still locked on: pull it clear of the dock, move Z by
+        # dock_rehome_z, and re-home X/Y so the next approach uses a fresh
+        # position.
+        gcmd.respond_info(
+            'T%d not seated after %d approaches; X/Y may have lost steps. '
+            'Re-homing X/Y at Z%+.1f and docking again'
+            % (tool, approaches, self.dock_rehome_z))
+        self._move(x=x - self.dock_predock_offset,
+                   feed=self.dock_retry_speed * 60.)
+        toolhead = self.printer.lookup_object('toolhead')
+        status = toolhead.get_status(self.printer.get_reactor().monotonic())
+        if self.dock_rehome_z and 'z' in status.get('homed_axes', ''):
+            z = toolhead.get_position()[2] + self.dock_rehome_z
+            z = min(max(z, status['axis_minimum'].z),
+                    status['axis_maximum'].z)
+            self._move(z=z, feed=self.clearance_z_speed * 60.)
+        self._run('G28 X Y')
+
     def _dock(self, gcmd, tool, raise_z=True):
         x, y = self.docks[tool]
         clear_feed = self.clear_travel_speed * 60.
@@ -1391,40 +1867,14 @@ class Creator5Toolchanger:
         if raise_z:
             self._raise_z()
         approach_feed = self.dock_approach_speed * 60.
-        self._travel_to_lane(y, clear_feed)
-        self._move(x=x - self.dock_predock_offset, feed=clear_feed)
-        self._move(x=x - 10., feed=approach_feed)
-        # Release only with the head seated in its holder and the carriage at
-        # the mount. After lost steps the dock position is wrong, and an
-        # unchecked release dropped the head; keep it locked on instead.
         approaches = self.dock_seat_retries + 1
-        for attempt in range(approaches):
-            feed = approach_feed
-            if attempt:
-                # The head is still latched: back it out and approach again.
-                feed = self.dock_retry_speed * 60.
-                self._move(x=x - 10., feed=feed)
-            self._move(x=x, feed=feed)
-            self._run('M400')
-            self._pause_ms(self.toolchange_sensor_settle_ms)
-            seated, mounted, polls = self._wait_dock_seated(gcmd, tool)
-            if seated and mounted:
-                # Near misses are the evidence for a late-seating head; a
-                # first-read dock stays silent.
-                if attempt or polls:
-                    gcmd.respond_info(
-                        'T%d dock seated after %d ms (approach %d of %d)' % (
-                            tool, polls * SWITCH_POLL_MS, attempt + 1,
-                            approaches))
-                break
-            if attempt + 1 < approaches:
-                gcmd.respond_info(
-                    'T%d not seated after approach %d of %d (dock sensor %s, '
-                    'mount sensor %s); backing out to retry' % (
-                        tool, attempt + 1, approaches,
-                        'closed' if seated else 'open',
-                        'closed' if mounted else 'open'))
-        else:
+        seated, mounted = self._approach_dock(gcmd, tool, x, y, clear_feed,
+                                              approach_feed, approaches)
+        if not (seated and mounted) and self.dock_rehome:
+            self._rehome_xy_for_dock(gcmd, tool, x, approaches)
+            seated, mounted = self._approach_dock(gcmd, tool, x, y, clear_feed,
+                                                  approach_feed, approaches)
+        if not (seated and mounted):
             try:
                 self._run('TURN_OFF_HEATERS')
             except Exception:
@@ -1435,12 +1885,14 @@ class Creator5Toolchanger:
                 '(heaters off). XY may have lost steps: re-home before '
                 'docking' % (tool, 'closed' if seated else 'open',
                              'closed' if mounted else 'open', x, y,
-                             approaches))
+                             approaches * (2 if self.dock_rehome else 1)))
         self._run('MOTOR_RELEASE')
+        self._mark('unlocked')
         self._pause_ms(self.release_latch_wait_ms)
         self._move(x=self.approach_x,
                    feed=self.departure_speed * 60.)
         self._verify(gcmd, None, parked=tool)
+        self._mark('dock verified')
         # _dock() is AFC's custom_unselect command (bypassing its own
         # unload flow entirely), so lane_loaded/status never got cleared
         # here -- AFC kept reporting the lane as loaded indefinitely after
@@ -1449,7 +1901,11 @@ class Creator5Toolchanger:
         # the dock move above has already completed.
         extruder_name = 'extruder' if tool == 0 else 'extruder%d' % tool
         extruder_obj = self._afc_extruder(extruder_name)
-        if extruder_obj is not None and extruder_obj.lane_loaded:
+        # Only a head that is its own lane: its sensor re-marks the lane on
+        # the next pickup. A unit-fed head (ACE) keeps its filament docked,
+        # and nothing would mark it loaded again.
+        if (extruder_obj is not None and extruder_obj.lane_loaded
+                and extruder_obj.is_standalone()):
             lane = extruder_obj.lanes.get(extruder_obj.lane_loaded)
             if lane is not None:
                 lane.set_tool_unloaded(normal_toolchange=True)
@@ -1522,6 +1978,7 @@ class Creator5Toolchanger:
             self._pause_ms(self.toolchange_sensor_settle_ms)
             (mounted,), polls = self._poll_switches(
                 gcmd, [self.grab_buttons[tool]], self.pickup_mount_timeout_ms)
+            self._mark('at mount')
             if not mounted:
                 raise gcmd.error(
                     'T%d grab sensor did not engage at mount' % tool)
@@ -1539,6 +1996,7 @@ class Creator5Toolchanger:
             # Verify the physical sensors at the clear pullback point before
             # activation. The final departure can flow into AFC's return move.
             if self._verify(gcmd, tool, grab=(attempt + 1, grabs)) is not None:
+                self._mark('grab verified')
                 break
         extruder = 'extruder' if tool == 0 else 'extruder%d' % tool
         self._run('ACTIVATE_EXTRUDER EXTRUDER=%s' % extruder)
@@ -1550,6 +2008,14 @@ class Creator5Toolchanger:
             self._move(x=self.approach_x,
                        feed=self.pickup_departure_speed * 60.)
 
+    def _handle_sync_print_time(self, curtime, est_print_time, print_time):
+        # The first restart after a change is AFC's return move: let it use
+        # the short start delay too, then put the toolhead default back.
+        if self._pending_start_delay is not None and not self.busy:
+            self.printer.lookup_object('toolhead').buffer_time_start = (
+                self._pending_start_delay)
+            self._pending_start_delay = None
+
     def _with_motion(self, gcmd, operation, final_accel=None, accel=None):
         toolhead = self.printer.lookup_object('toolhead')
         old_accel = toolhead.get_max_velocity()[1]
@@ -1557,6 +2023,10 @@ class Creator5Toolchanger:
             self.printer.get_reactor().monotonic()).get('minimum_cruise_ratio')
         gcode_move = self.printer.lookup_object('gcode_move')
         was_absolute = gcode_move.get_status().get('absolute_coordinates')
+        if self._pending_start_delay is None:
+            self._pending_start_delay = toolhead.buffer_time_start
+        toolhead.buffer_time_start = min(toolhead.buffer_time_start,
+                                         self.toolchange_start_delay)
         self._ui_sensor_cache = None
         self.busy = True
         completed = False
@@ -1581,6 +2051,10 @@ class Creator5Toolchanger:
                 if not was_absolute:
                     self._run('G91')
             finally:
+                if not completed:
+                    # A failed change: nothing follows, restore it now
+                    toolhead.buffer_time_start = self._pending_start_delay
+                    self._pending_start_delay = None
                 self.busy = False
                 self._ui_sensor_cache = None
 
@@ -1829,8 +2303,18 @@ class Creator5Toolchanger:
             if attached is not None:
                 self._dock(gcmd, attached, raise_z=z_homed)
             self._pickup(gcmd, tool, raise_z=z_homed)
-        self._with_motion(gcmd, change,
-                          final_accel=self.post_select_accel)
+        self._tc_marks = [('start', self.printer.get_reactor().monotonic())]
+        try:
+            self._with_motion(gcmd, change,
+                              final_accel=self.post_select_accel)
+            self._mark('done')
+            marks = self._tc_marks
+            logging.info('Creator 5 toolchange T%s->T%d: %.3fs (%s)' % (
+                attached, tool, marks[-1][1] - marks[0][1], ', '.join(
+                    '%s +%.3f' % (label, t - prev) for (label, t), (_, prev)
+                    in zip(marks[1:], marks))))
+        finally:
+            self._tc_marks = None
         self._count_toolchange(tool)
         self._sync_clog_sensors(tool)
 
@@ -1948,7 +2432,8 @@ class Creator5Toolchanger:
         lift_speed = probe.get_lift_speed(gcmd)
         self._raise_z()
         self._move(x=x, y=y, feed=self.plate_check_travel_speed * 60.)
-        probe.multi_probe_begin(always_restore_toolhead=True)
+        context = ProbingContext(always_restore_toolhead=True, gcmd=gcmd)
+        probe.multi_probe_begin(context)
         try:
             values = []
             for i in range(runs):
@@ -1967,7 +2452,7 @@ class Creator5Toolchanger:
                     lift_z = toolhead.get_position()[2] + sample_retract_dist
                     self._move(z=lift_z, feed=lift_speed * 60)
         finally:
-            probe.multi_probe_end()
+            probe.multi_probe_end(context)
             self._raise_z()
         if (len(values) != runs or not all(math.isfinite(z) for z in values)
                 or max(values) - min(values) >= .1):
@@ -2548,21 +3033,24 @@ class Creator5Toolchanger:
         dock, grab, attached = self._preflight(gcmd)
         if attached is None:
             raise gcmd.error('No attached tool to move to the purge bucket')
-        # SPEED (mm/s) and ACCEL: notower's faster trip during a print
+        # Paused: stay at the paused height, the bed must not move.
+        paused = self._print_paused()
+        # SPEED (mm/s) and ACCEL: the faster trip notower and PAUSE ask for
         speed = gcmd.get_float('SPEED', None, above=0.)
         accel = gcmd.get_float('ACCEL', None, above=0.)
+
         def move():
-            self._raise_z()
+            if not paused:
+                self._raise_z()
             self._run('G90')
-            self._move_to_prep_bucket(speed * 60. if speed else None)
+            self._move_to_prep_bucket(speed * 60. if speed else None,
+                                      raise_z=not paused)
         self._with_motion(gcmd, move, accel=accel)
 
     def _verify_purge_z(self, gcmd):
         # A paused print keeps the offset it was printing with. C5_AUTO_NOZZLE_Z
         # here would count the difference as baby stepping once RESUME restores it.
-        stats = self.printer.lookup_object('print_stats', None)
-        if stats is None or stats.get_status(
-                self.printer.get_reactor().monotonic())['state'] != 'paused':
+        if not self._print_paused():
             self.cmd_verify_nozzle_z(gcmd)
             return
         origin = self.printer.lookup_object('gcode_move').get_status()[
@@ -2572,30 +3060,41 @@ class Creator5Toolchanger:
                              % origin)
 
     def cmd_purge(self, gcmd):
+        self.purge_wiped = False
         length = gcmd.get_float('LENGTH', self.purge_length,
                                 minval=0., maxval=1000.)
         if not math.isfinite(length) or length <= 0.:
             raise gcmd.error('LENGTH must be finite and positive')
         speed = gcmd.get_float('SPEED', self.purge_speed, above=0., maxval=50.)
+        # KEEP_Z=1: purge at the current height (never lower Z), as a filament
+        # swap between multiplexed lanes does mid-print
+        keep_z = gcmd.get_int('KEEP_Z', 0, minval=0, maxval=1)
         dock, grab, attached = self._preflight(gcmd)
         if attached is None:
             raise gcmd.error('No attached tool for purge')
-        self._verify_purge_z(gcmd)
+        if not keep_z:
+            self._verify_purge_z(gcmd)
         extruder = 'extruder' if attached == 0 else 'extruder%d' % attached
         heater = self.printer.lookup_object(extruder)
         if not heater.get_status(self.printer.get_reactor().monotonic()).get(
                 'can_extrude'):
             raise gcmd.error('T%d is not hot enough to purge' % attached)
+        # Paused with a part on the bed: no Z moves at all. Lifting to safe_z
+        # and then going to purge_z would raise the bed toward the nozzle.
+        move_z = not self._print_paused()
+
         def purge():
             # The carriage has one physical drive. These logical extruder
             # objects select the attached hotend's temperature/flow context.
             self._run('ACTIVATE_EXTRUDER EXTRUDER=%s' % extruder)
             self._run('SAVE_GCODE_STATE NAME=C5_PURGE_PREP')
-            self._raise_z()
+            if move_z:
+                self._raise_z()
             try:
                 self._run('G90')
-                self._move_to_prep_bucket()
-                self._move(z=self.purge_z, feed=600, machine=False)
+                self._move_to_prep_bucket(raise_z=move_z)
+                if move_z and not keep_z:
+                    self._move(z=self.purge_z, feed=600, machine=False)
                 self._run('M83')
                 # One extrude-only move may not exceed
                 # max_extrude_only_distance; queued back to back they run as one
@@ -2604,11 +3103,23 @@ class Creator5Toolchanger:
                     step = min(PURGE_CHUNK_MM, left)
                     self._run('G1 E%.3f F%.0f' % (step, speed * 60.))
                     left -= step
-                self._run('G1 E-5 F1200')
+                self._run('G1 E-%.0f F1200' % PURGE_RETRACT_MM)
                 self._run('M400')
+                # Still at the purge spot, retracted: anything that must run
+                # before the head leaves the spot (e.g. a wipe) goes here.
+                switch = self.purge_wipe_switch
+                if switch is not None and switch.enabled:
+                    problem = self._purge_wipe_problem()
+                    if problem:
+                        # The purge is done; only the wipe is skipped
+                        gcmd.respond_info('Not wiping: %s' % problem)
+                    else:
+                        self._purge_wipe(self.purge_wipe_speed)
+                        self.purge_wiped = True
             finally:
                 try:
-                    self._raise_z()
+                    if move_z:
+                        self._raise_z()
                 finally:
                     self._run('RESTORE_GCODE_STATE NAME=C5_PURGE_PREP')
         gcmd.respond_info('T%d purging %.1f mm at X%.1f Y%.1f before cooldown'
@@ -3051,11 +3562,30 @@ class Creator5Toolchanger:
                 sensor_error = str(exc)
             if eventtime is not None:
                 self._ui_sensor_cache = (eventtime, active_tool, sensor_error)
+        corners = self.purge_wipe_corners
         return {'active_tool': active_tool, 'sensor_error': sensor_error,
                 'busy': self.busy,
                 'build_plate_detected': self.build_plate_detected,
                 'dock_positions': [list(p) for p in self.docks],
                 'tool_measurements': [list(p) for p in self.measurements],
+                # Purge spot and its approach waypoint (G-code coordinates),
+                # so macros never hard-code them
+                'purge_x': self.purge_x, 'purge_y': self.purge_y,
+                'prep_approach_x': self.prep_approach_x,
+                'prep_approach_y': self.prep_approach_y,
+                'purge_retract': PURGE_RETRACT_MM,
+                # mm/s, for RESUME's return to the print
+                'travel_speed': self.clear_travel_speed,
+                # Purge wipe pad (G-code X/Y), its stroke count and speed
+                # (mm/min), and where a pad may go
+                'purge_wipe_x1': corners[0], 'purge_wipe_y1': corners[1],
+                'purge_wipe_x2': corners[2], 'purge_wipe_y2': corners[3],
+                'purge_wipe_passes': self.purge_wipe_passes,
+                'purge_wipe_speed': self.purge_wipe_speed,
+                'purge_wipe_min_x': self.purge_wipe_min_x,
+                'purge_wipe_max_x': self.purge_wipe_max_x,
+                'purge_wipe_min_y': self.purge_wipe_min_y,
+                'purge_wiped': self.purge_wiped,
                 'need_purge': self._need_purge_flags()}
 
     def _need_purge_flags(self):

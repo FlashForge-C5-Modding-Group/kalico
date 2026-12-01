@@ -512,6 +512,8 @@ class AFCLane:
         """
         if self.unit_obj is None:
             raise error("Unit {unit} is not defined in your configuration file. Please defined unit ex. [AFC_BoxTurtle {unit}]".format(unit=self.unit))
+        if getattr(self, "inactive", False):
+            return
 
         if self.led_index is not None:
             # Verify that LED config is found
@@ -694,7 +696,8 @@ class AFCLane:
         enough time to start before AFC tries to connect. This fixes a race condition that can
         happen between klipper and moonraker when first starting up.
         """
-
+        if getattr(self, "inactive", False):
+            return
         if (self.unit_obj.type not in EXCLUDE_TYPES
             or (self.unit_obj.type in EXCLUDE_TYPES
                 and "AFC_lane" in self.fullname)):
@@ -713,6 +716,14 @@ class AFCLane:
         """
         # Saving reference to unit
         self.unit_obj: afcUnit = unit_obj
+        if getattr(unit_obj, "absent", False):
+            # The unit's hardware isn't attached (AFC_ACE fallback_without_ace): stay out of
+            # the unit, hub, extruder and AFC lane lists, so the toolhead keeps its
+            # standalone lane and T(n) map, and drop this lane from printer objects.
+            self.inactive = True
+            unit_obj.inactive_lanes.append(self)
+            self.printer.objects.pop(f"AFC_lane {self.name}", None)
+            return
         self.buffer_obj = self.unit_obj.buffer_obj
         add_to_other_obj = False
 
@@ -1238,7 +1249,10 @@ class AFCLane:
             self.logger.info("Infinite Spool: T%d ran out, switching to T%d" % (tool, to))
         try:
             if to is None:
-                self.gcode.run_script("PAUSE\nC5_FILAMENT_RUNOUT TOOL=%d" % tool)
+                # REASON=runout: PAUSE leaves the move and heaters to
+                # C5_FILAMENT_RUNOUT
+                self.gcode.run_script(
+                    "PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=%d" % tool)
             else:
                 # No PAUSE: the print only stops for the switch, which resumes
                 # it; a failed switch pauses it (AFC_error)
@@ -1359,7 +1373,10 @@ class AFCLane:
         if (self.hub_obj is not None
             and hasattr(self.hub_obj, 'is_virtual_pin')
             and self.hub_obj.is_virtual_pin()):
-            return self.loaded_to_hub
+            # A unit that feeds straight from its slot (the ACE) can load a lane
+            # whose spool is only in the slot, not staged yet
+            return self.loaded_to_hub or bool(
+                self.prep_state and getattr(self.unit_obj, 'loads_from_slot', False))
         else:
             return bool(self._load_state)
 
