@@ -106,6 +106,7 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.pickup_departure_speed = 80.
         self.board.clear_travel_speed = 600.
         self.board._tool_pa_memory = {}
+        self.board._afc = None
         self.board._restore_pressure_advance = mock.Mock()
         self.board.post_select_accel = None
         self.board.flow_verdict_settle_ms = 50
@@ -225,6 +226,75 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.cmd_wheel_runout(GCmd(TOOL=0))
 
         afc.error.AFC_error.assert_not_called()
+
+    def _need_purge_fixture(self, alias='extruder0'):
+        afc = self._afc_tool_fixture(alias)
+        afc.save_vars = mock.Mock()
+        for lane in afc.lanes.values():
+            lane.need_purge = True
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: afc if name == 'AFC' else default)
+        self.board._run = mock.Mock()
+        self.board._move = mock.Mock()
+        return afc
+
+    def test_clear_need_purge_clears_only_that_tool_and_saves(self):
+        for alias in ('extruder0', 'extruder'):
+            for tool in range(4):
+                with self.subTest(alias=alias, tool=tool):
+                    afc = self._need_purge_fixture(alias)
+                    self.board.cmd_clear_need_purge(GCmd(T=tool))
+                    name = (alias if tool == 0 else 'extruder%d' % tool)
+                    self.assertEqual(
+                        {lane.name: lane.need_purge
+                         for lane in afc.lanes.values()},
+                        {lane.name: lane.name != name
+                         for lane in afc.lanes.values()})
+                    afc.save_vars.assert_called_once_with()
+                    # never moves or heats anything
+                    self.board._run.assert_not_called()
+                    self.board._move.assert_not_called()
+
+    def test_status_reports_afc_need_purge_per_tool(self):
+        # AFC_lane leaves need_purge out of its live status; print start
+        # reads it from here instead.
+        self.board.attached_tool_from_pins = lambda: None
+        for alias in ('extruder0', 'extruder'):
+            with self.subTest(alias=alias):
+                afc = self._need_purge_fixture(alias)
+                afc.lanes['extruder2'].need_purge = False
+                self.board._afc = afc
+                self.assertEqual(self.board.get_status()['need_purge'],
+                                 [True, True, False, True])
+        # no AFC: nothing is marked
+        self.board._afc = None
+        self.assertEqual(self.board.get_status()['need_purge'], [False] * 4)
+
+    def test_clear_need_purge_skips_the_save_when_already_clear(self):
+        afc = self._need_purge_fixture()
+        afc.lanes['extruder2'].need_purge = False
+        self.board.cmd_clear_need_purge(GCmd(T=2))
+        afc.save_vars.assert_not_called()
+
+    def test_clear_need_purge_without_afc_does_nothing(self):
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: default)
+        self.board._run = mock.Mock()
+        self.board.cmd_clear_need_purge(GCmd(T=1))
+        self.board._run.assert_not_called()
+
+    def test_clear_need_purge_rejects_a_bad_tool(self):
+        class RangeGCmd(GCmd):
+            def get_int(self, name, default=None, minval=None, maxval=None):
+                value = self.params.get(name, default)
+                if value is None or not minval <= value <= maxval:
+                    raise self.error('bad %s' % name)
+                return value
+        afc = self._need_purge_fixture()
+        for params in ({'T': 4}, {'T': -1}, {}):
+            with self.subTest(params=params), self.assertRaises(RuntimeError):
+                self.board.cmd_clear_need_purge(RangeGCmd(**params))
+        afc.save_vars.assert_not_called()
 
     def test_runout_switch_resolves_t0_alias_as_source_and_target(self):
         for alias in ('extruder0', 'extruder'):

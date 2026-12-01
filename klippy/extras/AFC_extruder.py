@@ -667,6 +667,9 @@ class AFCExtruder:
                                 if self.on_shuttle():
                                     self.tc_lane.set_tool_loaded()
                                     self.tc_lane.set_loaded()
+                                # New filament went in without a load: flag it
+                                # so the next print start can purge it.
+                                self.tc_lane.need_purge = bool(self.enable_standalone_purge)
                             # A custom load command drives the entire load;
                             # otherwise standalone AFC advances to the nozzle.
                             elif (not self.load_active

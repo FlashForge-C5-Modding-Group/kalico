@@ -288,6 +288,7 @@ class Creator5AfcSensorTest(unittest.TestCase):
             tc_lane=lane, tool_start_state=False, afc=afc,
             on_shuttle=lambda: True, printer=mock.Mock(state_message='Ready'),
             auto_load_on_tool_start=False, load_active=False,
+            enable_standalone_purge=False,
             tool_stn=100, load_unload_sequence=mock.Mock(),
             logger=mock.Mock())
 
@@ -314,6 +315,7 @@ class Creator5AfcSensorTest(unittest.TestCase):
             tc_lane=lane, tool_start_state=False, afc=afc,
             on_shuttle=lambda: False, printer=mock.Mock(state_message='Ready'),
             auto_load_on_tool_start=False, load_active=False,
+            enable_standalone_purge=False,
             tool_stn=100, load_unload_sequence=mock.Mock(),
             logger=mock.Mock())
 
@@ -324,6 +326,63 @@ class Creator5AfcSensorTest(unittest.TestCase):
         lane.set_tool_loaded.assert_not_called()
         lane.set_loaded.assert_not_called()
         self.assertTrue(extruder.tool_start_state)
+
+    def _fresh_filament_extruder(self, printing=False, prep_done=True,
+                                 mounted=False, standalone_purge=True):
+        lane = mock.Mock(_afc_prep_done=prep_done, custom_load_cmd=None,
+                         need_purge=False)
+        afc = mock.Mock()
+        afc.function.is_printing.return_value = printing
+        return types.SimpleNamespace(
+            tc_unit_name='Tools', is_standalone=lambda: True,
+            tc_lane=lane, tool_start_state=False, afc=afc,
+            on_shuttle=lambda: mounted,
+            printer=mock.Mock(state_message='Ready'),
+            auto_load_on_tool_start=False, load_active=False,
+            enable_standalone_purge=standalone_purge,
+            tool_stn=100, load_unload_sequence=mock.Mock(),
+            logger=mock.Mock())
+
+    def test_filament_pushed_in_without_load_marks_need_purge(self):
+        # Docked or mounted, new filament without AFC's load is marked so
+        # print start purges it, and the mark is saved to AFC.var.
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'tool_start_callback')
+        for mounted in (False, True):
+            with self.subTest(mounted=mounted):
+                extruder = self._fresh_filament_extruder(mounted=mounted)
+                callback(extruder, 0., True)
+                self.assertIs(extruder.tc_lane.need_purge, True)
+                extruder.afc.save_vars.assert_called_once_with()
+                extruder.load_unload_sequence.assert_not_called()
+
+    def test_filament_pushed_in_with_standalone_purge_off_is_not_marked(self):
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'tool_start_callback')
+        extruder = self._fresh_filament_extruder(standalone_purge=False)
+        callback(extruder, 0., True)
+        self.assertIs(extruder.tc_lane.need_purge, False)
+
+    def test_need_purge_not_marked_while_printing_or_before_prep(self):
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'tool_start_callback')
+        for case in ({'printing': True, 'mounted': True},
+                     {'prep_done': False}):
+            with self.subTest(**case):
+                extruder = self._fresh_filament_extruder(**case)
+                callback(extruder, 0., True)
+                self.assertIs(extruder.tc_lane.need_purge, False)
+                # the switch state is still tracked
+                self.assertTrue(extruder.tool_start_state)
+
+    def test_filament_removed_leaves_need_purge_alone(self):
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'tool_start_callback')
+        extruder = self._fresh_filament_extruder()
+        extruder.tool_start_state = True
+        extruder.tc_lane.need_purge = True
+        callback(extruder, 0., False)
+        self.assertIs(extruder.tc_lane.need_purge, True)
 
     def test_on_shuttle_marks_loaded_once_mounted_with_filament_already_present(self):
         on_shuttle = load_method('AFC_extruder.py', 'AFCExtruder',
