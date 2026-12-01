@@ -36,10 +36,15 @@ class PowerLossRecovery:
         # Seconds to wait after the Z lift before homing X and Y on resume.
         self.home_delay = config.getfloat('home_delay', 5., minval=0.)
         self.toolchanger_name = config.get('toolchanger', 'creator5_toolchanger')
-        # While a resume is pending the bed is held at the print's temperature
-        # so the part stays stuck down and doesn't warp; idle_timeout turning
-        # it off is undone. Declining the resume turns the heaters off.
-        self.keep_bed_hot = config.getboolean('keep_bed_hot', True)
+        # While a resume is pending the bed can be held at the print's
+        # temperature so the part stays stuck down. Off by default: it heats
+        # an unattended printer after any interrupted print, including one
+        # stopped by a heater fault. When on, the hold ends after
+        # max_bed_hold seconds, or as soon as anything else (the user,
+        # TURN_OFF_HEATERS, idle_timeout) lowers the bed's target.
+        self.keep_bed_hot = config.getboolean('keep_bed_hot', False)
+        self.max_bed_hold = config.getfloat('max_bed_hold', 1800., minval=0.,
+                                            maxval=4. * 3600.)
         self.bed_heater_name = config.get('bed_heater', 'heater_bed')
         # Macro variables a resume needs back, as MACRO:VARIABLE: by default
         # notower's, which the print start macro the resume doesn't rerun sets.
@@ -51,6 +56,9 @@ class PowerLossRecovery:
                 raise config.error('save_macro_variables: use MACRO:VARIABLE, not %r' % item)
             self.macro_variables.append((macro, variable))
         self._bed_target = None
+        self._last_saved = None
+        self._bed_applied = False
+        self._bed_hold_end = 0.
         self._bed_timer = None
         self.pending = None
         self._last_state = 'standby'
@@ -69,6 +77,8 @@ class PowerLossRecovery:
         self.printer.register_event_handler('klippy:ready', self._handle_ready)
         self.printer.register_event_handler('klippy:disconnect',
                                             self._writer.close)
+        self.printer.register_event_handler('klippy:shutdown',
+                                            self._handle_shutdown)
         self.gcode.register_command(
             'RECOVER_PRINT', self.cmd_RECOVER_PRINT,
             desc='Resume the print interrupted at the last abnormal '
@@ -81,6 +91,17 @@ class PowerLossRecovery:
             'POWER_LOSS_RECOVERY_ARM', self.cmd_POWER_LOSS_RECOVERY_ARM,
             desc=self.cmd_POWER_LOSS_RECOVERY_ARM_help)
 
+    def _handle_shutdown(self):
+        # A shutdown mid-print (a heater fault, a lost MCU) leaves the print
+        # "paused", which doesn't clear the state, so the print is still
+        # offered for resume after FIRMWARE_RESTART. Mark it, so the bed is
+        # never heated again automatically after a shutdown.
+        if self._armed and self._last_saved is not None:
+            state = dict(self._last_saved)
+            state['shutdown'] = True
+            self._last_saved = state
+            self._write_state(state)
+
     def _handle_ready(self):
         self.pending = self._load_state()
         if self.pending is not None and self.pending.get('in_progress'):
@@ -91,11 +112,16 @@ class PowerLossRecovery:
                 self.pending.get('filename'), self.pending.get('file_position', 0),
                 self.pending.get('file_size', 0))
             target = self.pending.get('heater_targets', {}).get(self.bed_heater_name, 0.)
-            if self.keep_bed_hot and target > 0.:
+            if self.pending.get('shutdown'):
+                logging.info('power_loss_recovery: the print ended in a '
+                             'shutdown; not holding %s', self.bed_heater_name)
+            elif self.keep_bed_hot and target > 0.:
                 logging.info('power_loss_recovery: holding %s at %.1f until the '
                              'print is resumed or discarded',
                              self.bed_heater_name, target)
                 self._bed_target = target
+                self._bed_applied = False
+                self._bed_hold_end = self.reactor.monotonic() + self.max_bed_hold
                 self.reactor.update_timer(self._bed_timer, self.reactor.NOW)
         else:
             self.pending = None
@@ -112,8 +138,24 @@ class PowerLossRecovery:
                             self.bed_heater_name)
             self._bed_target = None
             return self.reactor.NEVER
-        if heater.get_status(eventtime)['target'] < self._bed_target - 0.5:
+        if eventtime >= self._bed_hold_end:
+            logging.info('power_loss_recovery: no resume after %.0f s; no '
+                         'longer holding %s', self.max_bed_hold,
+                         self.bed_heater_name)
+            heater.set_temp(0.)
+            self._stop_holding_bed()
+            return self.reactor.NEVER
+        current = heater.get_status(eventtime)['target']
+        if current < self._bed_target - 0.5:
+            if self._bed_applied:
+                # Someone turned it down: respect that instead of fighting it.
+                logging.info('power_loss_recovery: %s target lowered to %.1f; '
+                             'no longer holding it', self.bed_heater_name,
+                             current)
+                self._stop_holding_bed()
+                return self.reactor.NEVER
             heater.set_temp(self._bed_target)
+            self._bed_applied = True
         return eventtime + 15.
 
     def _stop_holding_bed(self):
@@ -253,6 +295,7 @@ class PowerLossRecovery:
             'macro_variables': self._macro_variables(),
             'timestamp': time.time(),
         }
+        self._last_saved = state
         self._write_state(state)
 
     # -- resume ---------------------------------------------------------
