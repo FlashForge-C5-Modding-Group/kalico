@@ -8,7 +8,9 @@ testing changes on a real printer. Nothing here changes behaviour until it is tu
 At speed, the motor's back-EMF and inductance push the current off its target. Without feedforward,
 the current PI has to catch up every time the speed changes, so the current lags during acceleration
 and deceleration. `MCLIB_SET_FEEDFORWARD` adds the voltage those effects need up front, worked out
-from the commanded speed, so the PI only corrects what's left.
+from the commanded speed, so the PI only corrects what's left. It scales with the speed, so it fades in
+from standstill; it used to switch on at the slow threshold (33.7 mm/s at 16 microsteps), which stepped
+about 2 V onto d there and buzzed at speeds near it.
 
 It is off by default (`feedforward: 0`). To try it:
 
@@ -22,6 +24,29 @@ It is off by default (`feedforward: 0`). To try it:
 
 To keep it, add `feedforward: 100` (or the gain that worked best) under `[mclib stepper_x]` and
 `[mclib stepper_y]`. Z ignores it.
+
+## Current bandwidth
+
+`current_bandwidth` scales the current PI gains (100 = stock, about 1 kHz). While X/Y move, the current loop
+makes a whine at 2.3-2.8 kHz, and it follows the gains. Measured with a microphone at 60 mm/s: −84 dB at 200%,
+−89 dB at 100%, −96 dB at 50%, and gone at 25%. Step timing (`step_error` 5 and 25 us), interpolation mode and
+feedforward don't change it. Lower gains track the current worse as the motor's electrical frequency nears the
+bandwidth (1.24 Hz per mm/s on X/Y). At 50%, the 4th-harmonic torque ripple at 60 mm/s was 12 dB louder, and
+high speeds need the full gains.
+
+So the bandwidth can follow the speed: `current_bandwidth_slow` up to `current_bandwidth_slow_speed`
+(default 150 mm/s), blended to `current_bandwidth` at `current_bandwidth_fast_speed` (default 250 mm/s).
+Speeds are motor belt speeds. On CoreXY a pure X or Y move turns both motors at that speed, while a diagonal
+move turns one at up to 1.41 times it. To try it live:
+
+    MCLIB_SET_BANDWIDTH STEPPER=stepper_x PERCENT=100 SLOW=50 SLOW_SPEED=150 FAST_SPEED=250
+
+Do the same for `stepper_y`. `PERCENT` on its own sets one bandwidth for all speeds again. To keep it:
+
+    [mclib stepper_x]
+    current_bandwidth_slow: 50
+
+Add the same under `[mclib stepper_y]`, with the speed options if the defaults don't suit.
 
 ## Microsteps
 
@@ -117,6 +142,9 @@ Klipper's timer dispatch, and steps then took up to 18 us out of single control 
   It measured about 9% more toolhead vibration at 50-200 Hz in short accelerating moves (two runs each,
   repeatable): Klipper's step times carry up to 25 us of compression error, and the quadratic term, taken from
   the ratio of two step periods, amplifies it. Linear is the default.
+- Leaving fast mode starts both current PIs from the voltage fast mode was applying, turned into the command
+  frame, so the output carries on. The stock code kept their old integrals and jumped about 7 V on a phase
+  each time a move slowed back below the crossover.
 
 ## Zero-crossing compensation (tried, not kept)
 

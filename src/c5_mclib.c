@@ -922,6 +922,27 @@ commanded_omega(const struct c5_mclib_motor *m)
     return m->direction ? omega : -omega;
 }
 
+// The gain schedule follows speed changes (~5 ms at 20 kHz), not the
+// step-to-step jitter of the period
+#define PI_SPEED_LP 0.01f
+
+// Lower gains pass less current-sensor noise to the motor (an audible
+// whine at slow speed) but track the current worse as the electrical
+// frequency nears the bandwidth, so blend toward the fast gains with speed.
+// pi_update integrates ki*error, so changing gains doesn't step the output.
+C5_FAST static void
+pi_schedule_update(struct c5_mclib_motor *m)
+{
+    float hz = __builtin_fabsf(commanded_omega(m)) * (1.0f / ANGLE_TAU);
+    m->pi_speed_lp += PI_SPEED_LP * (hz - m->pi_speed_lp);
+    float x = (m->pi_speed_lp - m->pi_slow_hz)
+        / (m->pi_fast_hz - m->pi_slow_hz);
+    x = clip_upper_lower(x, 0.0f, 1.0f);
+    float s = m->pi_slow + x * (m->pi_fast - m->pi_slow);
+    m->d_pi.kp = m->q_pi.kp = m->pi_kp_base * s;
+    m->d_pi.ki = m->q_pi.ki = m->pi_ki_base * s;
+}
+
 // Angle error below the fast-move speed, from the back-EMF estimate with its
 // standstill part taken out. Returns 0 when it can't be trusted.
 C5_FAST static uint8_t
@@ -1072,6 +1093,8 @@ note_ripple(struct c5_mclib_motor *m)
 // (|k| <= 1 keeps the speed 1 - k (1 - 2u) at or above zero)
 #define QUADRATIC_K_LIMIT 0.9f
 
+C5_FAST static void leave_fast_mode(struct c5_mclib_motor *m);
+
 C5_FAST static void
 run_state_update(struct c5_mclib_motor *m, float initial_error)
 {
@@ -1090,8 +1113,9 @@ run_state_update(struct c5_mclib_motor *m, float initial_error)
             m->fast_mode = 1u;
         }
         if (m->last_period
-            > m->crossover_threshold + m->crossover_hysteresis)
-            m->fast_mode = 0u;
+            > m->crossover_threshold + m->crossover_hysteresis
+            && m->fast_mode)
+            leave_fast_mode(m);
     }
 
     if ((int32_t)m->elapsed > (int32_t)m->stop_timeout) {
@@ -1113,7 +1137,8 @@ run_state_update(struct c5_mclib_motor *m, float initial_error)
         m->step_period = period;
         float ratio = (float)(int32_t)m->elapsed / (float)period;
         m->speed_scale = 1.0f;
-        if (m->interpolation >= C5_INTERP_QUADRATIC
+        if ((m->interpolation == C5_INTERP_QUADRATIC
+             || m->interpolation == C5_INTERP_QUADRATIC_ANGLE)
             && m->next_state == C5_NEXT_AT && !m->reversed
             && m->elapsed < period) {
             // The parabola through the previous, this and the next step
@@ -1160,14 +1185,16 @@ hold_current_update(struct c5_mclib_motor *m)
 }
 
 #define FEEDFORWARD_LIMIT (0.75f * VOLTAGE_LIMIT)
+// The speed comes from single step periods, which Klipper's step compression
+// moves by up to 25 us: +-20% at 100 mm/s, a volt or more of noise at the
+// step rate, above the current PI's reach. Low-passed at ~300 Hz it still
+// follows acceleration.
+#define FF_SPEED_LP 0.09f
 
-// d-axis voltage the motor needs at the commanded speed: back-EMF plus the
-// L*w*iq cross-coupling, so the PI only corrects what is left
+// Commanded speed from the current step period (rad/s electrical)
 C5_FAST static float
-feedforward_d(const struct c5_mclib_motor *m)
+feedforward_omega(const struct c5_mclib_motor *m)
 {
-    if (m->mode != MODE_RUN || m->slow || m->axis >= 2u)
-        return 0.0f;
     uint32_t period = m->interpolation && m->step_period
         ? m->step_period : m->last_period;
     if ((int32_t)m->elapsed > (int32_t)period)
@@ -1176,12 +1203,50 @@ feedforward_d(const struct c5_mclib_motor *m)
         return 0.0f;
     float omega = ANGLE_TAU * MOTOR_TIME_HZ * m->speed_scale
         / ((float)period * (float)(4u << m->exponent));
-    if (!m->direction)
-        omega = -omega;
+    return m->direction ? omega : -omega;
+}
+
+// d-axis voltage the motor needs at speed omega: back-EMF plus the L*w*iq
+// cross-coupling, so the PI only corrects what is left
+C5_FAST static float
+feedforward_volts(const struct c5_mclib_motor *m, float omega)
+{
     float v = -omega * (m->inductance * m->reference_q
                         + m->motor_constant);
     v = clip_upper_lower(v, -FEEDFORWARD_LIMIT, FEEDFORWARD_LIMIT);
     return m->feedforward_gain * v;
+}
+
+// Scales with the commanded speed, so it fades in from standstill; a cutoff
+// at the slow threshold stepped ~2 V onto d there
+C5_FAST static float
+feedforward_d(struct c5_mclib_motor *m)
+{
+    if (m->mode != MODE_RUN || m->axis >= 2u) {
+        m->ff_omega = 0.0f;
+        return 0.0f;
+    }
+    m->ff_omega += FF_SPEED_LP * (feedforward_omega(m) - m->ff_omega);
+    return feedforward_volts(m, m->ff_omega);
+}
+
+// Back to stepping from fast mode: start both current PIs from the voltage
+// being applied, in the command frame, so the output doesn't jump
+C5_FAST static void
+leave_fast_mode(struct c5_mclib_motor *m)
+{
+    m->fast_mode = 0u;
+    float sine, cosine, vd, vq;
+    sine_cosine(m->command_angle, &sine, &cosine);
+    forward_transform(m->previous_voltage_a, m->previous_voltage_b,
+                      sine, cosine, &vd, &vq);
+    if (m->feedforward_gain > 0.0f && m->mode == MODE_RUN && m->axis < 2u) {
+        // fast mode doesn't run the feedforward: start it at the speed now
+        m->ff_omega = feedforward_omega(m);
+        vd -= feedforward_volts(m, m->ff_omega);
+    }
+    m->d_pi.integral = vd;
+    m->q_pi.integral = vq;
 }
 
 C5_FAST static void
@@ -1334,8 +1399,8 @@ c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
         || (int32_t)m->elapsed > (int32_t)m->slow_threshold;
     if (m->slow) {
         m->quarter_count = 0u;
-        if (m->axis < 2u)
-            m->fast_mode = 0u;
+        if (m->axis < 2u && m->fast_mode)
+            leave_fast_mode(m);
     }
 
     observer_update(m, ia, ib);
@@ -1360,6 +1425,8 @@ c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
         run_state_update(m, initial_error);
     if (m->mode == MODE_HOLD)
         hold_current_update(m);
+    if (m->pi_scheduled)
+        pi_schedule_update(m);
 
     float sine, cosine;
     if (m->axis < 2u && m->fast_mode)
@@ -1461,20 +1528,42 @@ c5_mclib_take_timing(struct c5_mclib_motor *m,
     m->timing.ripple_samples = 0;
 }
 
-C5_FAST void
-c5_mclib_pi_scale(struct c5_mclib_motor *m, uint32_t percent)
+C5_FAST static float
+pi_scale_factor(uint32_t percent)
 {
     if (percent < 25u)
         percent = 25u;
     if (percent > 400u)
         percent = 400u;
+    return (float)percent / 100.0f;
+}
+
+C5_FAST void
+c5_mclib_pi_scale(struct c5_mclib_motor *m, uint32_t percent)
+{
     if (m->pi_kp_base == 0.0f) {
         m->pi_kp_base = m->d_pi.kp;
         m->pi_ki_base = m->d_pi.ki;
     }
-    float s = (float)percent / 100.0f;
+    m->pi_scheduled = 0u;
+    float s = pi_scale_factor(percent);
     m->d_pi.kp = m->q_pi.kp = m->pi_kp_base * s;
     m->d_pi.ki = m->q_pi.ki = m->pi_ki_base * s;
+}
+
+C5_FAST void
+c5_mclib_pi_schedule(struct c5_mclib_motor *m, uint32_t slow, uint32_t fast,
+                     uint32_t slow_hz, uint32_t fast_hz)
+{
+    c5_mclib_pi_scale(m, fast);
+    if (slow == fast || fast_hz <= slow_hz)
+        return;
+    m->pi_slow = pi_scale_factor(slow);
+    m->pi_fast = pi_scale_factor(fast);
+    m->pi_slow_hz = (float)slow_hz;
+    m->pi_fast_hz = (float)fast_hz;
+    m->pi_speed_lp = 0.0f;
+    m->pi_scheduled = 1u;
 }
 
 C5_FAST void

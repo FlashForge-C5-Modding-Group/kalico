@@ -616,9 +616,6 @@ test_xy_crossover_resonance_and_limits(void)
     static const uint32_t retain_fast[8] = {
         1334, 13665, 13665, 13665, 11765, 11765, 3234, 11765,
     };
-    static const uint32_t leave_fast[8] = {
-        1825, 13174, 13174, 13174, 9552, 9552, 5447, 9552,
-    };
     struct c5_mclib_motor m;
     struct c5_mclib_output out;
     uint32_t now = prepare_xy_period(&m, 1, 2242);
@@ -642,7 +639,9 @@ test_xy_crossover_resonance_and_limits(void)
     now += 2444u;
     c5_mclib_update(&m, now, 0.0f, 0.0f, &out);
     CHECK(m.fast_mode == 0, "XY exits fast mode above 2443");
-    expect_output("crossover 2444 waveform", &out, 1, leave_fast);
+    // Leaving fast mode carries on from the voltage it applied (the stock
+    // code jumped ~2200 counts on phase B here)
+    expect_output("crossover 2444 waveform", &out, 1, retain_fast);
 
     const uint8_t slots[] = { 1, 2, 4 };
     for (uint8_t direction = 0; direction < 2; direction++) {

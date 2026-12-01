@@ -96,8 +96,15 @@ struct c5_mclib_motor {
     uint32_t crossover_threshold, slow_threshold;
     uint32_t crossover_hysteresis, damping_threshold;
     float feedforward_gain;
+    // commanded speed for the feedforward, low-passed (rad/s electrical)
+    float ff_omega;
     // current PI gains at 100% (1 kHz bandwidth), for c5_mclib_pi_scale()
     float pi_kp_base, pi_ki_base;
+    // Speed-scheduled PI gains (c5_mclib_pi_schedule): pi_slow times the
+    // base gains at and below pi_slow_hz, pi_fast from pi_fast_hz up
+    // (electrical Hz of the low-passed commanded speed), linear between
+    float pi_slow, pi_fast, pi_slow_hz, pi_fast_hz, pi_speed_lp;
+    uint8_t pi_scheduled;
     // slow part of the load angle, taken out before its harmonics are summed
     float load_angle_lp;
     // load angle harmonics against the commanded angle, per direction
@@ -209,8 +216,13 @@ void c5_mclib_take_timing(struct c5_mclib_motor *m,
 void c5_mclib_injection_scale(struct c5_mclib_motor *m, uint32_t percent);
 // d-axis back-EMF and cross-coupling feedforward in percent (0 = off)
 void c5_mclib_feedforward(struct c5_mclib_motor *m, uint32_t percent);
-// Current PI gains in percent of the stock 1 kHz bandwidth (100 = stock)
+// Current PI gains in percent of the stock 1 kHz bandwidth (100 = stock);
+// ends a speed schedule
 void c5_mclib_pi_scale(struct c5_mclib_motor *m, uint32_t percent);
+// Current PI gains by speed: slow percent up to slow_hz, fast percent from
+// fast_hz (electrical), blended between
+void c5_mclib_pi_schedule(struct c5_mclib_motor *m, uint32_t slow,
+                          uint32_t fast, uint32_t slow_hz, uint32_t fast_hz);
 // Load angle harmonic analysis: arm clears and starts it; the sums are read
 // with c5_mclib_take_harmonics
 void c5_mclib_arm_harmonics(struct c5_mclib_motor *m);

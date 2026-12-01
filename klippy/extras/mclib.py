@@ -17,6 +17,8 @@ RIPPLE_POINTS = 6
 RIPPLE_MAX_AMP = 0.1
 # A single-point correction is held at every speed below this frequency
 RIPPLE_FLAT_HZ = 10000.
+PI_SCHEDULE_FORMAT = ("mclib_set_pi_schedule oid=%c slow=%u fast=%u"
+                      " slow_hz=%u fast_hz=%u")
 TIMING_RUN_FORMAT = (
     "mclib_timing_run oid=%c run_max=%u run_avg=%u run_samples=%u"
     " gap_max=%u missed=%u timer_max=%u own_max=%u serial_max=%u"
@@ -62,6 +64,15 @@ class MCLIB:
         # current PI bandwidth in percent of stock (1 kHz)
         self.pi_scale = config.getint('current_bandwidth', 100, minval=25,
                                       maxval=400)
+        # Lower bandwidth at slow speed (less whine), blended up to
+        # current_bandwidth between the two speeds (mm/s of belt travel)
+        self.pi_scale_slow = config.getint('current_bandwidth_slow',
+                                           self.pi_scale, minval=25,
+                                           maxval=400)
+        self.pi_slow_speed = config.getfloat('current_bandwidth_slow_speed',
+                                             150., above=0.)
+        self.pi_fast_speed = config.getfloat(
+            'current_bandwidth_fast_speed', 250., above=self.pi_slow_speed)
         self.td1_amp = int(config.getfloat('td1_amp', 0., minval=0., maxval=run_current)* 1000)
         self.td1_phase1 = int(config.getfloat('td1_phase1', 0.)* 1000)
         self.td1_phase2 = int(config.getfloat('td1_phase2', 0.)* 1000)
@@ -239,7 +250,20 @@ class MCLIB:
         # firmware
         self.set_pi_scale_cmd = self.mcu.try_lookup_command(
             "mclib_set_pi_scale oid=%c percent=%u")
-        if self.set_pi_scale_cmd is not None and self.pi_scale != 100:
+        self.set_pi_schedule_cmd = self.mcu.try_lookup_command(
+            PI_SCHEDULE_FORMAT)
+        if self.pi_scale_slow != self.pi_scale:
+            if self.set_pi_schedule_cmd is None:
+                logging.warning("%s: current_bandwidth_slow needs newer"
+                                " mainboard firmware", self.name)
+            else:
+                self.mcu.add_config_cmd(
+                    "mclib_set_pi_schedule oid=%d slow=%u fast=%u"
+                    " slow_hz=%u fast_hz=%u"
+                    % ((self.oid,) + self._pi_schedule_args()))
+        if (self.set_pi_scale_cmd is not None and self.pi_scale != 100
+                and (self.pi_scale_slow == self.pi_scale
+                     or self.set_pi_schedule_cmd is None)):
             self.mcu.add_config_cmd("mclib_set_pi_scale oid=%d percent=%u"
                                     % (self.oid, self.pi_scale))
         self.arm_harmonics_cmd = self.mcu.try_lookup_command(
@@ -463,15 +487,48 @@ class MCLIB:
         return {key: (complex(p['c'], p['s']) * 1e-7, p['count'])
                 for key, p in self.harmonics.items()}
 
+    def _electrical_hz(self, speed):
+        # An electrical cycle is four full steps
+        rotation_dist, steps_per_rotation = self.stepper.get_rotation_distance()
+        full_steps = steps_per_rotation / (1 << self.microstep)
+        return speed / rotation_dist * full_steps / 4.
+
+    def _pi_schedule_args(self):
+        return (self.pi_scale_slow, self.pi_scale,
+                int(self._electrical_hz(self.pi_slow_speed) + .5),
+                int(self._electrical_hz(self.pi_fast_speed) + .5))
+
     cmd_MCLIB_SET_BANDWIDTH_help = ("Set the current controller bandwidth in"
-                                    " percent of stock (PERCENT, 100 = 1 kHz)")
+                                    " percent of stock (PERCENT, 100 = 1 kHz;"
+                                    " SLOW= for less up to SLOW_SPEED,"
+                                    " blended to PERCENT at FAST_SPEED)")
     def cmd_MCLIB_SET_BANDWIDTH(self, gcmd):
         if self.set_pi_scale_cmd is None:
             raise gcmd.error("%s: firmware has no mclib_set_pi_scale"
                              % (self.name,))
         percent = gcmd.get_int('PERCENT', minval=25, maxval=400)
+        slow = gcmd.get_int('SLOW', percent, minval=25, maxval=400)
+        slow_speed = gcmd.get_float('SLOW_SPEED', self.pi_slow_speed,
+                                    above=0.)
+        fast_speed = gcmd.get_float('FAST_SPEED', self.pi_fast_speed,
+                                    above=slow_speed)
+        if slow != percent and self.set_pi_schedule_cmd is None:
+            raise gcmd.error("%s: firmware has no mclib_set_pi_schedule"
+                             % (self.name,))
+        self.pi_scale, self.pi_scale_slow = percent, slow
+        self.pi_slow_speed, self.pi_fast_speed = slow_speed, fast_speed
+        if slow != percent:
+            self.set_pi_schedule_cmd.send(
+                [self.oid] + list(self._pi_schedule_args()))
+            gcmd.respond_info(
+                "%s: current bandwidth %d%% up to %.0f mm/s, %d%% from"
+                " %.0f mm/s (until restart; set current_bandwidth,"
+                " current_bandwidth_slow, current_bandwidth_slow_speed and"
+                " current_bandwidth_fast_speed in [mclib %s] to keep it)"
+                % (self.name, slow, slow_speed, percent, fast_speed,
+                   self.name))
+            return
         self.set_pi_scale_cmd.send([self.oid, percent])
-        self.pi_scale = percent
         gcmd.respond_info("%s: current bandwidth %d%% (until restart; set"
                           " current_bandwidth in [mclib %s] to keep it)"
                           % (self.name, percent, self.name))
@@ -645,7 +702,8 @@ class MCLIB:
     cmd_MCLIB_SET_RIPPLE_help = ("Set or show torque ripple correction "
                                  "(HARMONIC, DIR=1 forward or 0 reverse, "
                                  "AMP in A, PHASE in rad; SAVE=1 to save the "
-                                 "tables)")
+                                 "tables; CLEAR=1 removes them until restart,"
+                                 " back to the stock damping)")
     def cmd_MCLIB_SET_RIPPLE(self, gcmd):
         if self.set_ripple_cmd is None:
             raise gcmd.error("Ripple correction needs newer mainboard "
@@ -662,6 +720,15 @@ class MCLIB:
                                    val)
             gcmd.respond_info("Run SAVE_CONFIG to keep the %s ripple "
                               "correction" % (self.name,))
+            return
+        if gcmd.get_int('CLEAR', 0):
+            # Empty tables hand every harmonic back to the stock damping
+            targets = [harmonic] if harmonic else list(self.ripple)
+            for k in targets:
+                self.set_ripple_table(k, [])
+            gcmd.respond_info("%s: ripple correction %s removed until restart"
+                              % (self.name, "%d" % harmonic if harmonic
+                                 else "tables"))
             return
         if harmonic is None:
             lines = ["%s ripple_%d: %s" % (self.name, k,
