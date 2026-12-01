@@ -25,6 +25,12 @@
 #define VOLTAGE_LIMIT_SQUARED 0x1.1fc292p+9f
 #define MIN_DUTY 0x1.47ae14p-5f
 #define DUTY_SCALE 0x1.555556p-5f
+// VFA correction: the current sample to PWM delay (one 50 us control period
+// plus half of one for the PWM) until calibration measures it, and how far
+// the lead may boost a harmonic (|1 + jx| at 2 is 2.24 times)
+#define VFA_DEFAULT_DELAY 75e-6f
+#define VFA_MAX_DELAY_NS 1000000u
+#define VFA_LEAD_LIMIT 2.0f
 
 static const float atan_table[102] = {
     0x0.0p+0f, 0x1.47aaba0000000p-7f, 0x1.47a2c20000000p-6f,
@@ -201,36 +207,6 @@ sine_cosine(float angle, float *sine, float *cosine)
 }
 
 C5_FAST static float
-scalar_sine(float angle)
-{
-    float x = reduce_angle(angle);
-    float z;
-    uint8_t negative;
-    if (x < ANGLE_HALF_PI) {
-        z = x;
-        negative = 0u;
-    } else if (x < ANGLE_PI) {
-        z = ANGLE_PI - x;
-        negative = 0u;
-    } else if (x < ANGLE_THREE_HALF_PI) {
-        z = x - ANGLE_PI;
-        negative = 1u;
-    } else {
-        z = ANGLE_TAU - x;
-        negative = 1u;
-    }
-
-    float q = z * TRIG_SCALE;
-    int32_t n = trunc_s32(q);
-    float integer = (float)n;
-    float base = sine_table[n + 1];
-    float difference = sine_table[n + 2] - base;
-    if (negative)
-        return (integer - q) * difference - base;
-    return base + (q - integer) * difference;
-}
-
-C5_FAST static float
 atan_interpolate(float q, uint8_t negative, uint8_t guard,
                  float addition, uint8_t add_before)
 {
@@ -372,7 +348,6 @@ observer_phase(struct c5_mclib_observer *o, float current,
         value = -o->injection_magnitude;
     else
         value = o->inner_slope * error;
-    value *= o->injection_scale;
     *injection = value;
     float estimate = o->b * (previous_voltage - value) + o->a * old_estimate;
     *filtered += o->filter_coefficient * (value - *filtered);
@@ -419,10 +394,8 @@ c5_mclib_init(struct c5_mclib_motor *m, uint8_t axis)
     m->ramp_ticks = 200000000u;
     m->crossover_threshold = 2343u;
     m->crossover_hysteresis = 100u;
-    m->damping_threshold = 2468u;
     m->slow_threshold = 37500u;
     m->interpolation = C5_INTERP_LINEAR;
-    m->speed_scale = 1.0f;
     m->slow = 1u;
 
     float pi_limit = 0x1.7fd70ap+4f;
@@ -462,11 +435,11 @@ c5_mclib_init(struct c5_mclib_motor *m, uint8_t axis)
     pi_reset(&m->q_pi);
     pi_reset(&m->outer_pi);
     m->observer.injection_magnitude = 36.0f;
-    m->observer.injection_scale = 1.0f;
     m->observer.error_threshold = 0.5f;
     m->observer.inner_slope = 72.0f;
     m->observer.filter_coefficient = 0x1.a8ebd0p-3f;
     m->observer.compensation_denominator = 0x1.473fd2p+12f;
+    m->vfa_delay = VFA_DEFAULT_DELAY;
 }
 
 C5_FAST void
@@ -512,23 +485,13 @@ C5_FAST void
 c5_mclib_microstep(struct c5_mclib_motor *m,
                     uint8_t interpolate, uint16_t exponent)
 {
-    m->interpolation = interpolate;
+    m->interpolation = interpolate ? C5_INTERP_LINEAR : 0u;
     m->exponent = exponent;
     m->phase_increment = (uint16_t)arm_lsl(1u, 14u - exponent);
     m->stop_timeout = arm_lsl(8333333u, 8u - exponent);
     m->crossover_threshold = scale_step_ticks(2343u, exponent);
     m->crossover_hysteresis = scale_step_ticks(100u, exponent);
-    m->damping_threshold = scale_step_ticks(2468u, exponent);
     m->slow_threshold = scale_step_ticks(37500u, exponent);
-}
-
-C5_FAST void
-c5_mclib_interpolation(struct c5_mclib_motor *m, uint8_t mode)
-{
-    if (mode > C5_INTERP_QUADRATIC_ANGLE)
-        mode = C5_INTERP_QUADRATIC_ANGLE;
-    m->interpolation = mode;
-    m->speed_scale = 1.0f;
 }
 
 C5_FAST void
@@ -552,6 +515,21 @@ c5_mclib_stall_threshold(struct c5_mclib_motor *m, uint32_t threshold)
     m->stall_threshold = (float)threshold / 1000.0f;
 }
 
+// Any correction to run: a table, or a stock damping value
+C5_FAST static void
+update_vfa_active(struct c5_mclib_motor *m)
+{
+    uint8_t active = 0u;
+    for (uint8_t i = 0; i < C5_RIPPLE_HARMONICS; i++)
+        if (m->ripple[i][0].count || m->ripple[i][1].count)
+            active = 1u;
+    for (uint8_t s = 0; s < 3u; s++)
+        for (uint8_t d = 0; d < 2u; d++)
+            if (m->damp_sin[s][d] != 0.0f || m->damp_cos[s][d] != 0.0f)
+                active = 1u;
+    m->ripple_active = active;
+}
+
 C5_FAST void
 c5_mclib_resonance(struct c5_mclib_motor *m,
                     uint8_t tdx, uint32_t amp, uint32_t phase1,
@@ -560,9 +538,16 @@ c5_mclib_resonance(struct c5_mclib_motor *m,
     uint8_t slot = tdx >> 1;
     if (slot >= 3u)
         return;
-    m->resonance_amplitude[slot] = (float)amp / 1000.0f;
-    m->resonance_phase_forward[slot] = (float)phase1 / 1000.0f;
-    m->resonance_phase_reverse[slot] = (float)phase2 / 1000.0f;
+    float amplitude = (float)amp / 1000.0f;
+    const uint32_t phases[2] = { phase2, phase1 };
+    for (uint8_t d = 0; d < 2u; d++) {
+        // amp * sin(x + phase) = sin(x) * amp cos(phase) + cos(x) * amp sin
+        float sine, cosine;
+        sine_cosine((float)phases[d] / 1000.0f, &sine, &cosine);
+        m->damp_sin[slot][d] = amplitude * cosine;
+        m->damp_cos[slot][d] = amplitude * sine;
+    }
+    update_vfa_active(m);
 }
 
 C5_FAST void
@@ -581,58 +566,40 @@ c5_mclib_ripple(struct c5_mclib_motor *m, uint8_t harmonic,
         float sine, cosine;
         sine_cosine(phase, &sine, &cosine);
         t->freq[index] = (float)freq_mhz / 1000.0f;
-        // amp * sin(x + phase) = sin(x) * amp cos(phase) + cos(x) * amp sin
         t->sin_part[index] = amp * cosine;
         t->cos_part[index] = amp * sine;
     }
-    uint8_t active = 0u;
-    for (uint8_t i = 0; i < C5_RIPPLE_HARMONICS; i++)
-        if (m->ripple[i][0].count || m->ripple[i][1].count)
-            active = 1u;
-    m->ripple_active = active;
+    update_vfa_active(m);
+}
+
+C5_FAST void
+c5_mclib_vfa_delay(struct c5_mclib_motor *m, uint32_t delay_ns)
+{
+    if (delay_ns > VFA_MAX_DELAY_NS)
+        delay_ns = VFA_MAX_DELAY_NS;
+    m->vfa_delay = (float)delay_ns * 1e-9f;
 }
 
 // Electrical frequency of the current step rate
 #define MOTOR_TIME_HZ 100000000.0f
-// Outside a table's points the correction fades out: by this factor of
-// the last point's frequency above, to zero at half the first one's below
-// (a one-point table applies at every speed)
-#define RIPPLE_FADE 1.1f
 
-C5_FAST static float
-ripple_frequency(const struct c5_mclib_motor *m)
-{
-    float period = (float)m->step_period * (float)(4u << m->exponent);
-    return period > 0.0f ? MOTOR_TIME_HZ / period : 0.0f;
-}
-
-// How much of harmonic table t applies at freq (1 inside its points, fading
-// to 0 outside), and the interpolated sin and cos parts at full weight
-C5_FAST static float
+// Table t's sin and cos parts at freq: interpolated between its points,
+// the end values past either end (the lag compensation makes a point valid
+// at other speeds, so nothing fades out)
+C5_FAST static void
 ripple_lookup(const struct c5_mclib_ripple_table *t, float freq,
               float *sp, float *cp)
 {
     uint8_t n = t->count;
-    if (!n)
-        return 0.0f;
-    if (n == 1u) {
-        // A single point is one correction at every speed
+    if (n == 1u || freq <= t->freq[0]) {
         *sp = t->sin_part[0];
         *cp = t->cos_part[0];
-        return 1.0f;
+        return;
     }
-    if (freq <= t->freq[0]) {
-        *sp = t->sin_part[0];
-        *cp = t->cos_part[0];
-        float w = 2.0f * freq / t->freq[0] - 1.0f;
-        return w > 0.0f ? w : 0.0f;
-    }
-    float last = t->freq[n - 1u];
-    if (freq >= last) {
+    if (freq >= t->freq[n - 1u]) {
         *sp = t->sin_part[n - 1u];
         *cp = t->cos_part[n - 1u];
-        float w = 1.0f - (freq - last) / ((RIPPLE_FADE - 1.0f) * last);
-        return w > 0.0f ? w : 0.0f;
+        return;
     }
     uint8_t j = 1u;
     while (freq > t->freq[j])
@@ -640,38 +607,6 @@ ripple_lookup(const struct c5_mclib_ripple_table *t, float freq,
     float f = (freq - t->freq[j - 1u]) / (t->freq[j] - t->freq[j - 1u]);
     *sp = t->sin_part[j - 1u] + f * (t->sin_part[j] - t->sin_part[j - 1u]);
     *cp = t->cos_part[j - 1u] + f * (t->cos_part[j] - t->cos_part[j - 1u]);
-    return 1.0f;
-}
-
-C5_FAST static float
-ripple_correction(const struct c5_mclib_motor *m)
-{
-    uint8_t dir = m->direction ? 1u : 0u;
-    float freq = ripple_frequency(m);
-    float correction = 0.0f;
-    for (uint8_t i = 0; i < C5_RIPPLE_HARMONICS; i++) {
-        float sp, cp;
-        float w = ripple_lookup(&m->ripple[i][dir], freq, &sp, &cp);
-        if (w <= 0.0f)
-            continue;
-        float sine, cosine;
-        sine_cosine((float)(i + 1u) * m->command_angle, &sine, &cosine);
-        correction += w * (sp * sine + cp * cosine);
-    }
-    return correction;
-}
-
-// Share of the stock resonance damping for harmonic left to it: none
-// where a ripple table covers the current speed
-C5_FAST static float
-stock_damping_share(const struct c5_mclib_motor *m, uint8_t harmonic)
-{
-    if (m->mode != MODE_RUN)
-        return 1.0f;
-    float sp, cp;
-    float w = ripple_lookup(&m->ripple[harmonic - 1u][m->direction ? 1u : 0u],
-                            ripple_frequency(m), &sp, &cp);
-    return 1.0f - w;
 }
 
 void
@@ -736,7 +671,6 @@ c5_mclib_disable(struct c5_mclib_motor *m)
     m->reference_q = 0.0f;
     observer_reset(&m->observer);
     m->mode = MODE_DISABLED;
-    m->speed_scale = 1.0f;
     m->stall = 0u;
     m->slow = 1u;
     m->hold_transition = 0u;
@@ -917,9 +851,55 @@ commanded_omega(const struct c5_mclib_motor *m)
         period = m->elapsed;
     if (!period)
         return 0.0f;
-    float omega = ANGLE_TAU * MOTOR_TIME_HZ * m->speed_scale
+    float omega = ANGLE_TAU * MOTOR_TIME_HZ
         / ((float)period * (float)(4u << m->exponent));
     return m->direction ? omega : -omega;
+}
+
+// The VFA correction the current reference takes off d. A table harmonic
+// gives the current the motor should get, so it is sent ahead of the
+// current loop: the loop (pole-zero cancelled PI, bandwidth kp/L) passes a
+// harmonic at k*omega as 1 / (1 + j k omega L / kp), so it is multiplied by
+// 1 + j k omega L / kp (capped), and the angle runs vfa_delay ahead for the
+// sampling and PWM delay. Harmonics 1, 2 and 4 without a table use the stock
+// damping value as it always applied.
+C5_FAST static float
+vfa_correction(const struct c5_mclib_motor *m)
+{
+    uint8_t dir = m->direction ? 1u : 0u;
+    float omega = commanded_omega(m);
+    float freq = __builtin_fabsf(omega) * (1.0f / ANGLE_TAU);
+    float lead = m->d_pi.kp > 0.0f ? omega * m->inductance / m->d_pi.kp
+        : 0.0f;
+    float ahead = m->command_angle + omega * m->vfa_delay;
+    float correction = 0.0f;
+    for (uint8_t i = 0; i < C5_RIPPLE_HARMONICS; i++) {
+        float k = (float)(i + 1u), sp, cp, angle;
+        const struct c5_mclib_ripple_table *t = &m->ripple[i][dir];
+        if (t->count) {
+            float raw_sp, raw_cp;
+            ripple_lookup(t, freq, &raw_sp, &raw_cp);
+            float x = clip_upper_lower(k * lead, -VFA_LEAD_LIMIT,
+                                       VFA_LEAD_LIMIT);
+            // (sp + j cp) * (1 + j x)
+            sp = raw_sp - x * raw_cp;
+            cp = raw_cp + x * raw_sp;
+            angle = ahead;
+        } else if (m->axis < 2u && (i == 0u || i == 1u || i == 3u)) {
+            uint8_t slot = (uint8_t)((i + 1u) >> 1);
+            sp = m->damp_sin[slot][dir];
+            cp = m->damp_cos[slot][dir];
+            if (sp == 0.0f && cp == 0.0f)
+                continue;
+            angle = m->command_angle;
+        } else {
+            continue;
+        }
+        float sine, cosine;
+        sine_cosine(k * angle, &sine, &cosine);
+        correction += sp * sine + cp * cosine;
+    }
+    return correction;
 }
 
 // Angle error below the fast-move speed, from the back-EMF estimate with its
@@ -1068,10 +1048,6 @@ note_ripple(struct c5_mclib_motor *m)
         t->ripple_samples++;
 }
 
-// Bounds the quadratic term so the angle never runs backwards within a step
-// (|k| <= 1 keeps the speed 1 - k (1 - 2u) at or above zero)
-#define QUADRATIC_K_LIMIT 0.9f
-
 C5_FAST static void leave_fast_mode(struct c5_mclib_motor *m);
 
 C5_FAST static void
@@ -1115,22 +1091,6 @@ run_state_update(struct c5_mclib_motor *m, float initial_error)
         }
         m->step_period = period;
         float ratio = (float)(int32_t)m->elapsed / (float)period;
-        m->speed_scale = 1.0f;
-        if ((m->interpolation == C5_INTERP_QUADRATIC
-             || m->interpolation == C5_INTERP_QUADRATIC_ANGLE)
-            && m->next_state == C5_NEXT_AT && !m->reversed
-            && m->elapsed < period) {
-            // The parabola through the previous, this and the next step
-            // (exact at constant acceleration), so the speed doesn't jump
-            // at every step: position u - k u (1 - u) of the step, speed
-            // 1 - k (1 - 2u) times the step's average
-            float t = (float)period, tp = (float)m->last_period;
-            float k = t * (tp - t) / (tp * (t + tp));
-            k = clip_upper_lower(k, -QUADRATIC_K_LIMIT, QUADRATIC_K_LIMIT);
-            if (m->interpolation == C5_INTERP_QUADRATIC)
-                m->speed_scale = 1.0f - k * (1.0f - 2.0f * ratio);
-            ratio -= k * ratio * (1.0f - ratio);
-        }
         int32_t delta = trunc_s32(ratio * (float)m->phase_increment);
         uint16_t interpolated;
         if (m->direction) {
@@ -1180,7 +1140,7 @@ feedforward_omega(const struct c5_mclib_motor *m)
         period = m->elapsed;
     if (!period)
         return 0.0f;
-    float omega = ANGLE_TAU * MOTOR_TIME_HZ * m->speed_scale
+    float omega = ANGLE_TAU * MOTOR_TIME_HZ
         / ((float)period * (float)(4u << m->exponent));
     return m->direction ? omega : -omega;
 }
@@ -1234,22 +1194,8 @@ nonfast_control(struct c5_mclib_motor *m, float ia, float ib,
 {
     m->reference_d = 0.0f;
     m->reference_q = m->active_current;
-    if (m->axis < 2u && m->last_period >= m->damping_threshold) {
-        static const float multiplier[3] = { 1.0f, 2.0f, 4.0f };
-        float compensation = 0.0f;
-        for (uint8_t i = 0; i < 3u; i++) {
-            float phase = m->direction ? m->resonance_phase_forward[i]
-                : m->resonance_phase_reverse[i];
-            float angle = multiplier[i] * m->command_angle + phase;
-            float share = m->ripple_active
-                ? stock_damping_share(m, (uint8_t)multiplier[i]) : 1.0f;
-            compensation += share * m->resonance_amplitude[i]
-                * scalar_sine(angle);
-        }
-        m->reference_d -= compensation;
-    }
     if (m->ripple_active && m->mode == MODE_RUN)
-        m->reference_d -= ripple_correction(m);
+        m->reference_d -= vfa_correction(m);
     sine_cosine(m->command_angle, sine, cosine);
     forward_transform(ia, ib, *sine, *cosine,
                       &m->measured_d, &m->measured_q);
@@ -1335,37 +1281,6 @@ pwm_phase(float voltage, uint32_t *compare, uint8_t *negative)
     }
 }
 
-// The load angle (commanded minus observed, in electrical radians): its
-// slow part is the load, the rest is the rotor leading and lagging plus the
-// observer's own error. Its harmonics against the commanded angle can be
-// measured, in non-fast moves on X/Y above the slow threshold. (Feeding it
-// back as d current was tried: the observer's large 4th harmonic error went
-// straight into the motor.)
-#define LOAD_ANGLE_LP 0.0025f       // ~8 Hz at 20 kHz
-
-C5_FAST static void
-load_angle_update(struct c5_mclib_motor *m, float error)
-{
-    uint8_t moving = m->axis < 2u && m->mode == MODE_RUN && !m->fast_mode
-        && !m->slow;
-    if (!moving) {
-        m->load_angle_lp = error;
-        return;
-    }
-    m->load_angle_lp += LOAD_ANGLE_LP * (error - m->load_angle_lp);
-    float ac = error - m->load_angle_lp;
-    if (m->harm_armed) {
-        uint8_t dir = m->direction ? 1u : 0u;
-        for (uint8_t i = 0; i < C5_ANALYZE_HARMONICS; i++) {
-            float sine, cosine;
-            sine_cosine((float)(i + 1u) * m->command_angle, &sine, &cosine);
-            m->harm_cos[dir][i] += ac * cosine;
-            m->harm_sin[dir][i] += ac * sine;
-        }
-        m->harm_count[dir]++;
-    }
-}
-
 C5_FAST uint8_t
 c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
                  float ia, float ib, struct c5_mclib_output *out)
@@ -1398,7 +1313,6 @@ c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
     else if (initial_error < -ANGLE_PI_CORRECTION)
         initial_error += ANGLE_TAU_CORRECTION;
     update_stall_state(m, ia, ib, initial_error);
-    load_angle_update(m, initial_error);
 
     if (m->mode == MODE_RUN)
         run_state_update(m, initial_error);
@@ -1522,43 +1436,11 @@ c5_mclib_pi_scale(struct c5_mclib_motor *m, uint32_t percent)
 }
 
 C5_FAST void
-c5_mclib_arm_harmonics(struct c5_mclib_motor *m)
-{
-    memset(m->harm_cos, 0, sizeof(m->harm_cos));
-    memset(m->harm_sin, 0, sizeof(m->harm_sin));
-    m->harm_count[0] = m->harm_count[1] = 0u;
-    m->harm_armed = 1u;
-}
-
-C5_FAST void
-c5_mclib_take_harmonics(struct c5_mclib_motor *m, uint8_t dir,
-                        float *cosines, float *sines, uint32_t *count)
-{
-    dir = dir ? 1u : 0u;
-    for (uint8_t i = 0; i < C5_ANALYZE_HARMONICS; i++) {
-        cosines[i] = m->harm_cos[dir][i];
-        sines[i] = m->harm_sin[dir][i];
-    }
-    *count = m->harm_count[dir];
-}
-
-C5_FAST void
 c5_mclib_feedforward(struct c5_mclib_motor *m, uint32_t percent)
 {
     if (percent > 100u)
         percent = 100u;
     m->feedforward_gain = (float)percent / 100.0f;
-}
-
-C5_FAST void
-c5_mclib_injection_scale(struct c5_mclib_motor *m, uint32_t percent)
-{
-    float scale = (float)percent / 100.0f;
-    if (scale > 1.0f)
-        scale = 1.0f;
-    if (scale < 0.1f)
-        scale = 0.1f;
-    m->observer.injection_scale = scale;
 }
 
 C5_FAST void

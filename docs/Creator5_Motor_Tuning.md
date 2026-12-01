@@ -29,7 +29,7 @@ To keep it, add `feedforward: 100` (or the gain that worked best) under `[mclib 
 
 `current_bandwidth` scales the current PI gains (100 = stock, about 1 kHz). While X/Y move, the current loop
 makes a whine at 2.3-2.8 kHz, and it follows the gains. Measured with a microphone at 60 mm/s: −84 dB at 200%,
-−89 dB at 100%, −96 dB at 50%, and gone at 25%. Step timing (`step_error` 5 and 25 us), interpolation mode and
+−89 dB at 100%, −96 dB at 50%, and gone at 25%. Step timing (`step_error` 5 and 25 us), quadratic interpolation and
 feedforward don't change it. Lower gains track the current worse as the motor's electrical frequency nears the
 bandwidth (1.24 Hz per mm/s on X/Y). At 50%, the 4th-harmonic torque ripple at 60 mm/s was 12 dB louder, and
 high speeds need the full gains.
@@ -44,12 +44,11 @@ threshold now follow the configured `microsteps`. At the default of 16, nothing 
 they stay at the same motor speeds, so higher microstep settings can be tested without moving those
 switch points. Recalibrate ripple correction after changing microsteps.
 
-## Injection scale
+## Observer injection scale (tried, not kept)
 
-`MCLIB_SET_INJECTION` scales the observer's sliding-mode correction term. That term is internal to
-the position estimate and never reaches the motor, so lowering it does not make the motors quieter.
-It only makes the angle estimate (used in fast mode and for stall and slip detection) worse. Leave
-it at 100 outside of bench tests.
+Scaling the observer's sliding-mode correction term didn't make the motors quieter: that term is internal to
+the position estimate and never reaches the motor. Lowering it only made the angle estimate (used in fast mode
+and for stall and slip detection) worse, so the command was removed.
 
 ## Measuring ripple
 
@@ -71,27 +70,55 @@ Commands:
 | --- | --- |
 | `MCLIB_RIPPLE_MEASURE STEPPER=stepper_x SPEED=80 [PASSES=3]` | Every harmonic at one motor speed, with its noise level. |
 | `MCLIB_RIPPLE_SWEEP STEPPER=stepper_x [SPEED_MIN=10 SPEED_MAX=150 SPEED_STEP=10] [HARMONICS=1,2,3,4] [PASSES=1]` | Every harmonic over a range of speeds; prints each harmonic's peak above 3x noise and writes all of it to `/tmp/mclib_ripple_<stepper>_<time>.csv`. The default range is `sweep` in `[mclib_ripple]`. |
-| `MCLIB_RIPPLE_CALIBRATE STEPPER=stepper_x HARMONICS=2,4,6,8 SPEEDS=AUTO` | Calibrate at the speeds where each harmonic shows. |
+| `MCLIB_RIPPLE_CALIBRATE STEPPER=stepper_x [HARMONICS=1,2,4,6,8] [SPEEDS=8,15,30,60,120]` | Calibrate the VFA correction (below). |
+| `MCLIB_SET_RIPPLE STEPPER=stepper_x` | Show the delay and tables; `HARMONIC= DIR= AMP= PHASE=` sets one value at every speed, `CLEAR=1` hands the tables back to the stock damping, `SAVE=1` stores them for `SAVE_CONFIG`. |
 
-With `SPEEDS=AUTO`, calibration clears the harmonics it calibrates, sweeps, and for each harmonic picks up to 5
-speeds where it is at least 5x its noise level and 5 nm in both directions, spread over its peaks. A
-harmonic that's in the noise everywhere keeps its old table. `SPEEDS=8,15,30` still calibrates at fixed speeds.
+## VFA correction
 
-At each speed the vibration responds linearly to the correction, so it is measured with the correction as it
-is and with two small probes, and the correction that cancels it follows directly. A probe that doesn't move
-the vibration to at least twice its noise level means the harmonic can't be corrected there, and that
-speed is skipped. Two more measurements refine it; a speed's correction is kept only if it takes off at
-least 20%. In reverse the electrical angle runs backwards, so it is followed backwards there; otherwise the
-response depends on the conjugate of the correction and the probes cancel out.
+The mainboard takes one correction per electrical harmonic off the d current, per direction. Harmonics 1, 2 and 4
+fall back to the stock VFA damping (`td1`/`td2`/`td4`, from `STEPPER_RESONANCE_*`) when they have no table, applied
+as the stock firmware did. A table (`vfa_<k>` under `[mclib stepper_x]`: groups of electrical Hz, amp and phase
+forward, amp and phase reverse) replaces it at every speed.
 
-A point that isn't kept in one direction is left at zero, which also turns off the stock damping there. So
-once a harmonic is done, its new table and the table it replaces are measured at the same speeds, and the new
-one is only kept if it leaves at least 10% less. On the printer used here, `SPEEDS=AUTO` on X for h2, 4, 6 and
-8 kept the old h2 table (new 1128 nm against 816 nm, summed over its speeds and both directions) and replaced
-h4 (534 to 362 nm), h6 (204 to 128 nm) and h8 (180 to 86 nm).
+A table holds the current the motor should get. The current loop lags: it passes a harmonic at `k·ω` as
+`1 / (1 + j·k·ω·L/kp)` (its bandwidth `kp/L`, which follows `current_bandwidth`), and the current comes a delay
+after the command. So the mainboard multiplies each table value by `1 + j·k·ω·L/kp` (capped at 2.24 times) and runs
+its angle `vfa_delay` ahead (default 75 us: one control period and half of one for the PWM). That lag used to be
+inside every calibrated point, which is why a point only held at its own speed and the tables faded out
+past their ends. Now a table's end values hold past either end, so corrections measured up to 150 mm/s
+keep working at travel speeds. Fast mode (above about 540 mm/s motor speed) has no correction.
 
-Before this, measurements were power at each harmonic from a single move and varied by up to 2x between runs.
-Now three runs of `PASSES=3` at 80 mm/s agree within about 10% for harmonics well above noise.
+Tables saved as `ripple_<k>` were fitted with the lag inside; they're ignored, so calibrate again. While a motor
+has only old tables, `[mclib]` adds a Klipper warning (listed in Fluidd and Mainsail) and reports
+`vfa_recalibrate: True` in its status; OpenCreator shows a red error and a dialog at every start from that.
+
+## Calibrating
+
+`MCLIB_RIPPLE_CALIBRATE` calibrates every harmonic at once at each speed. Each harmonic vibrates at its own
+frequency, so one measurement sees all of them: the vibration with the corrections as they are, then two
+small probes (real and imaginary) on all harmonics together give each one's response, and the correction that
+cancels it follows directly. A probe that doesn't move a harmonic to at least twice its noise level means it
+can't be corrected there. Two more measurements refine every harmonic together; a correction is kept only if
+it takes off at least 20%, otherwise the value carried from the slower speed stays. Each speed starts from the
+previous one's corrections. In reverse the electrical angle runs backwards, so it is followed backwards there.
+
+Then the delay: a delay the mainboard doesn't run ahead of turns harmonic `k`'s correction by `k·ω·error`, so it
+shows as the corrections rotating with speed. The delay (0 to 400 us) that makes each harmonic's corrections
+agree best across speeds is taken when it tightens them by at least 20%, and the points are turned to match.
+Last, the new tables and delay are measured against the ones they replace at the same speeds, and the new set
+is kept only if it leaves at least 10% less vibration. `SAVE=1` (default) stores `vfa_delay` and the tables for
+`SAVE_CONFIG`.
+
+On a Creator 5 Pro, the default run (harmonics 1, 2, 4, 6, 8 at 8 to 120 mm/s) took about 150 s a motor and kept
+the 75 us delay: the corrections already agreed across speeds within 4-5%, so the lead alone made them
+speed-independent. Against the previous tables (which faded out past their points) plus stock damping, harmonics
+2-8 summed over 15, 30, 60, 120 and 150 mm/s and both directions went from 5103 to 2344 nm on X and 3575 to
+1449 nm on Y. At 30 mm/s h2 is at 74 Hz, inside the 55-80 Hz frame resonance: the same measurement repeated reads
+178 to 642 nm with the table and about 3000 nm without, so single readings there scatter several times over. The
+correction adds about 1100 cycles to a moving update (3050 average, 9 us at most, of the 50 us period).
+
+Before the coherent measurement, measurements were power at each harmonic from a single move and varied by up
+to 2x between runs. Now three runs of `PASSES=3` at 80 mm/s agree within about 10% for harmonics well above noise.
 
 h1 usually sits in the noise: at its low frequency, frame resonances (55-80 Hz on the Creator 5 Pro used
 here) and accelerometer noise turn into a lot of displacement.
@@ -125,12 +152,11 @@ Klipper's timer dispatch, and steps then took up to 18 us out of single control 
   the constant on a host that forced both edges would move half the distance.
 - The mainboard firmware is built for the hard-float ABI (`-mfloat-abi=hard`), which made the control update
   about 5% faster than `softfp`.
-- Between steps the motor angle moves linearly to the next step's scheduled time. `interpolation_mode:
-  quadratic` in `[mclib]` (or `MCLIB_SET_INTERPOLATION STEPPER=... MODE=quadratic`) instead follows the parabola
-  through the previous, current and next step, which is exact at constant acceleration with perfect step times.
-  It measured about 9% more toolhead vibration at 50-200 Hz in short accelerating moves (two runs each,
-  repeatable): Klipper's step times carry up to 25 us of compression error, and the quadratic term, taken from
-  the ratio of two step periods, amplifies it. Linear is the default.
+- Between steps the motor angle moves linearly to the next step's scheduled time. A quadratic mode (the parabola
+  through the previous, current and next step, exact at constant acceleration with perfect step times) was tried
+  and removed: it measured about 9% more toolhead vibration at 50-200 Hz in short accelerating moves (two runs
+  each, repeatable). Klipper's step times carry up to 25 us of compression error, and the quadratic term, taken
+  from the ratio of two step periods, amplifies it.
 - Leaving fast mode starts both current PIs from the voltage fast mode was applying, turned into the command
   frame, so the output carries on. The stock code kept their old integrals and jumped about 7 V on a phase
   each time a move slowed back below the crossover.

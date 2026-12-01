@@ -30,11 +30,12 @@ MIN_GAIN = 0.2
 MIN_PROBE_SNR = 2.
 # Sweep: a harmonic shows where it is this many times its noise level
 MIN_SNR = 3.
-# Calibration speeds: clearly above noise and above this displacement (mm);
-# the Creator 5's harmonics are tens of nm
-PICK_SNR, PICK_MIN_DISP = 5., 5e-6
-MAX_POINTS = 5
+MAX_POINTS = 6
 HARMONIC_COUNT = 8
+# Delay fit: candidate current loop delays (s), and how much a fit must
+# tighten the corrections across speeds to replace the current delay
+DELAY_RANGE, DELAY_STEP = (0., 400e-6), 2e-6
+MIN_DELAY_GAIN = 0.2
 
 
 def window_slice(times, begin, end):
@@ -54,26 +55,6 @@ def phase_amplitude(times, values, phase):
     centered = values - (window[:, None] * values).sum(axis=0) / total
     return 2. * (window[:, None] * centered
                  * np.exp(-1j * phase)[:, None]).sum(axis=0) / total
-
-
-def pick_speeds(rows, harmonic, count):
-    """Up to count speeds where the harmonic vibrates most in both
-    directions, clearly above noise, spread over its peaks."""
-    by_speed = {}
-    for speed, d, k, disp, noise in rows:
-        if k == harmonic and disp >= max(PICK_MIN_DISP, PICK_SNR * noise):
-            by_speed.setdefault(speed, {})[d] = disp
-    usable = {s: min(v.values()) for s, v in by_speed.items() if len(v) == 2}
-    if not usable:
-        return []
-    gap = (max(usable) - min(usable)) / (2. * count)
-    picked = []
-    for s in sorted(usable, key=lambda s: (-usable[s], s)):
-        if len(picked) == count:
-            break
-        if all(abs(s - p) >= gap for p in picked):
-            picked.append(s)
-    return sorted(picked)
 
 
 def _clamp(c):
@@ -111,9 +92,7 @@ class MCLibRipple:
                  self.cmd_CALIBRATE_help),
                 ('MCLIB_RIPPLE_MEASURE', self.cmd_MEASURE,
                  self.cmd_MEASURE_help),
-                ('MCLIB_RIPPLE_SWEEP', self.cmd_SWEEP, self.cmd_SWEEP_help),
-                ('MCLIB_OBSERVER_CHECK', self.cmd_OBSERVER_CHECK,
-                 self.cmd_OBSERVER_CHECK_help)):
+                ('MCLIB_RIPPLE_SWEEP', self.cmd_SWEEP, self.cmd_SWEEP_help)):
             self.gcode.register_command(cmd, func, desc=desc)
 
     # Lookups
@@ -313,198 +292,237 @@ class MCLibRipple:
                                     cmath.phase(c[1]), abs(c[0]),
                                     cmath.phase(c[0]))])
 
-    def _calibrate_point(self, name, mclib, k, motor_speed, c, rounds):
-        """Correction for harmonic k at one speed, starting from c
-        ({direction: complex A}). The vibration responds linearly to the
-        correction, so two probes give the response and the correction that
-        cancels it. Returns (c, before, after, ok), vibration in mm."""
+    def _calibrate_speed(self, name, mclib, ks, v, start, rounds):
+        """Corrections for every harmonic of ks at motor speed v at once,
+        from start ({k: {direction: complex A}}). Each harmonic vibrates at
+        its own frequency, so one capture measures all of them and two
+        probes give every response. Returns {k: (c, before, after, ok,
+        weight)} for the harmonics measurable here, vibration in mm."""
         def measure(cs):
-            self._set(mclib, k, cs)
-            m = self._measure(name, mclib, motor_speed, [k], self.passes)
-            try:
-                return {d: m[d][k] for d in (0, 1)}
-            except KeyError:
-                raise self.gcode.error("harmonic %d not measurable at %g mm/s"
-                                       % (k, motor_speed))
+            for k, c in cs.items():
+                self._set(mclib, k, c)
+            return self._measure(name, mclib, v, list(cs), self.passes)
 
-        c = dict(c)
+        if not ks:
+            return {}
+        cs = {k: dict(start[k]) for k in ks}
+        base = measure(cs)
+        ks = [k for k in ks if all(k in base.get(d, {}) for d in (0, 1))]
+        if not ks:
+            return {}
+        cs = {k: cs[k] for k in ks}
         delta = self.probe
-        start = measure(c)
-        probes = (measure({d: c[d] + delta for d in (0, 1)}),
-                  measure({d: c[d] + 1j * delta for d in (0, 1)}))
-        best = {d: (c[d], start[d][0]) for d in (0, 1)}
-        gains, new = {}, {}
-        for d in (0, 1):
-            r0 = start[d][0]
-            gain = .5 * ((probes[0][d][0] - r0) / delta
-                         + (probes[1][d][0] - r0) / (1j * delta))
-            noise = max(start[d][1], probes[0][d][1], probes[1][d][1])
-            if np.linalg.norm(gain) * delta < MIN_PROBE_SNR * noise:
-                continue  # the probes didn't move it out of the noise
-            gains[d] = gain
-            new[d] = _step(c[d], r0, gain)
+        probes = [measure({k: {d: cs[k][d] + step for d in (0, 1)}
+                           for k in ks}) for step in (delta, 1j * delta)]
+        gains, new, best = {}, {}, {}
+        for k in ks:
+            for d in (0, 1):
+                r0 = base[d][k][0]
+                best[(k, d)] = (cs[k][d], r0)
+                gain = .5 * ((probes[0][d][k][0] - r0) / delta
+                             + (probes[1][d][k][0] - r0) / (1j * delta))
+                noise = max(base[d][k][1], probes[0][d][k][1],
+                            probes[1][d][k][1])
+                if np.linalg.norm(gain) * delta < MIN_PROBE_SNR * noise:
+                    continue  # the probes didn't move it out of the noise
+                gains[(k, d)] = gain
+                new[(k, d)] = _step(cs[k][d], r0, gain)
         for _ in range(rounds):
             if not gains:
                 break
-            trial = dict(c)
-            trial.update(new)
+            trial = {k: dict(cs[k]) for k in ks}
+            for (k, d), c in new.items():
+                trial[k][d] = c
             vib = measure(trial)
-            for d in gains:
-                if np.linalg.norm(vib[d][0]) < np.linalg.norm(best[d][1]):
-                    best[d] = (new[d], vib[d][0])
-                new[d] = _step(best[d][0], best[d][1], gains[d])
-        before = {d: float(np.linalg.norm(start[d][0])) for d in (0, 1)}
-        after = {d: float(np.linalg.norm(best[d][1])) for d in (0, 1)}
-        c = {d: best[d][0] for d in (0, 1)}
-        ok = {d: after[d] <= (1. - MIN_GAIN) * before[d] for d in (0, 1)}
-        if not all(ok.values()) and any(c[d] for d in (0, 1) if not ok[d]):
-            # No real gain over the correction carried from the last speed:
-            # keep it unless running uncorrected is quieter here
-            zero = measure({0: 0j, 1: 0j})
-            for d in (0, 1):
-                z = float(np.linalg.norm(zero[d][0]))
-                if not ok[d] and z < after[d]:
-                    c[d] = 0j
-                    after[d] = z
-        return c, before, after, ok
+            for key, gain in gains.items():
+                k, d = key
+                r = vib[d][k][0]
+                if np.linalg.norm(r) < np.linalg.norm(best[key][1]):
+                    best[key] = (new[key], r)
+                new[key] = _step(best[key][0], best[key][1], gain)
+        out = {}
+        for k in ks:
+            before = {d: float(np.linalg.norm(base[d][k][0])) for d in (0, 1)}
+            after = {d: float(np.linalg.norm(best[(k, d)][1]))
+                     for d in (0, 1)}
+            ok = {d: (k, d) in gains and after[d] <= (1. - MIN_GAIN)
+                  * before[d] for d in (0, 1)}
+            # A direction without a real gain keeps what it started from
+            c = {d: best[(k, d)][0] if ok[d] else cs[k][d] for d in (0, 1)}
+            weight = {d: float(np.linalg.norm(gains[(k, d)])) if ok[d]
+                      else 0. for d in (0, 1)}
+            out[k] = (c, before, after, ok, weight)
+        return out
 
-    def _total(self, name, mclib, k, speeds, table):
-        """Vibration of harmonic k summed over speeds and directions (mm)
-        with table in place."""
-        mclib.set_ripple_table(k, table)
+    @staticmethod
+    def _delay_spread(rows, shift):
+        """How far each harmonic's corrections differ across speeds once
+        turned by a delay change shift (s): the weighted share of their size.
+        rows: (k, d, omega rad/s signed, c, weight)."""
+        groups = {}
+        for k, d, omega, c, w in rows:
+            groups.setdefault((k, d), []).append(
+                (c * cmath.exp(-1j * k * omega * shift), w))
+        spread = size = 0.
+        for points in groups.values():
+            if len(points) < 2:
+                continue
+            total = sum(w for _, w in points)
+            mean = sum(c * w for c, w in points) / total
+            spread += sum(w * abs(c - mean) ** 2 for c, w in points)
+            size += sum(w * abs(c) ** 2 for c, w in points)
+        return spread / size if size else None
+
+    def _fit_delay(self, rows, delay):
+        """Delay change (s) that makes the corrections agree across speeds:
+        the current loop delay the firmware doesn't run ahead of yet turns a
+        harmonic's correction by k * omega * (delay error)."""
+        start = self._delay_spread(rows, 0.)
+        if start is None:
+            return 0., None, None
+        lo, hi = DELAY_RANGE
+        shifts = np.arange(lo - delay, hi - delay + DELAY_STEP / 2.,
+                           DELAY_STEP)
+        spreads = [self._delay_spread(rows, s) for s in shifts]
+        i = int(np.argmin(spreads))
+        if spreads[i] > (1. - MIN_DELAY_GAIN) * start:
+            return 0., start, start
+        return float(shifts[i]), start, spreads[i]
+
+    def _vibration(self, name, mclib, ks, speeds, tables, delay):
+        """Vibration of harmonics ks summed over speeds and directions (mm)
+        with tables ({k: points}, missing = none) and delay in place."""
+        mclib.set_vfa_delay(delay)
+        for k in ks:
+            mclib.set_ripple_table(k, tables.get(k, []))
         total = 0.
         for v in speeds:
-            m = self._measure(name, mclib, v, [k], self.passes)
+            m = self._measure(name, mclib, v, ks, self.passes)
             total += sum(float(np.linalg.norm(m[d][k][0]))
-                         for d in m if k in m[d])
+                         for d in m for k in m[d])
         return total
 
-    def _calibrate_harmonic(self, gcmd, name, mclib, k, rounds, speeds,
-                            previous):
+    def _calibrate(self, gcmd, name, mclib, ks, speeds, rounds):
+        """New tables and delay for harmonics ks; returns (tables, delay,
+        speeds that measured anything)."""
         cpm = self._cycles_per_mm(mclib)
-        c = {0: 0j, 1: 0j}
-        points = []
-        kept = 0
+        delay = mclib.get_vfa_delay()
+        carry = {k: {0: 0j, 1: 0j} for k in ks}
+        found = {k: [] for k in ks}
+        used = []
         for v in speeds:
-            freq = k * cpm * v
-            if freq < 20. or freq > MAX_HZ:
+            todo = [k for k in ks if 20. <= k * cpm * v <= MAX_HZ]
+            res = self._calibrate_speed(name, mclib, todo, v, carry, rounds)
+            if not res:
                 continue
-            c, before, after, ok = self._calibrate_point(name, mclib, k, v,
-                                                         c, rounds)
-            points.append((cpm * v, abs(c[1]), cmath.phase(c[1]),
-                           abs(c[0]), cmath.phase(c[0])))
-            kept += ok[0] + ok[1]
-
-            def result(d):
-                b, a = before[d] * 1e6, after[d] * 1e6
-                if ok[d]:
-                    return "%.1f -> %.1f" % (b, a)
-                return "%.1f, no gain, %s" % (
-                    b, "kept the slower speed's correction" if c[d]
-                    else "left off")
+            used.append(v)
+            parts = []
+            for k, (c, before, after, ok, weight) in sorted(res.items()):
+                carry[k] = c
+                found[k].append((v, c, weight))
+                parts.append("h%d %s" % (k, ", ".join(
+                    "%s %.1f -> %.1f" % ("fwd" if d else "rev",
+                                         before[d] * 1e6, after[d] * 1e6)
+                    if ok[d] else "%s %.1f, no gain" % (
+                        "fwd" if d else "rev", before[d] * 1e6)
+                    for d in (1, 0))))
+            gcmd.respond_info("%s at %g mm/s motor (nm): %s"
+                              % (name, v, "; ".join(parts)))
+        rows = [(k, d, 2. * math.pi * cpm * v * (1. if d else -1.), c[d],
+                 weight[d])
+                for k in ks for v, c, weight in found[k] for d in (0, 1)
+                if weight[d]]
+        shift, before, after = self._fit_delay(rows, delay)
+        if before is not None:
             gcmd.respond_info(
-                "%s harmonic %d at %.0f Hz (%.0f mm/s motor): forward %s, "
-                "reverse %s nm" % (name, k, freq, v, result(1), result(0)))
-        if not kept:
-            mclib.set_ripple_table(k, previous)
-            return 0
-        # A point left uncorrected in one direction also turns off the stock
-        # damping there, so check the whole table against what it replaces
-        # and keep whichever leaves less
-        used = [v for v in speeds if 20. <= k * cpm * v <= MAX_HZ]
-        new_total = self._total(name, mclib, k, used, points)
-        old_total = self._total(name, mclib, k, used, previous)
-        better = new_total < (1. - MIN_GAIN / 2.) * old_total
-        gcmd.respond_info(
-            "%s harmonic %d over %s mm/s: new %.1f nm, previous %.1f nm; %s"
-            % (name, k, ", ".join("%g" % v for v in used), new_total * 1e6,
-               old_total * 1e6, "keeping the new correction" if better
-               else "keeping the previous correction"))
-        mclib.set_ripple_table(k, points if better else previous)
-        return kept if better else 0
+                "%s current loop delay %.0f us (%s; corrections differ "
+                "across speeds by %.0f%%, %.0f%% at the old %.0f us)"
+                % (name, (delay + shift) * 1e6,
+                   "fitted" if shift else "kept", 100. * after,
+                   100. * before, delay * 1e6))
+        tables = {}
+        for k in ks:
+            points = []
+            for v, c, weight in found[k]:
+                turned = {d: c[d] * cmath.exp(
+                    -1j * k * 2. * math.pi * cpm * v * (1. if d else -1.)
+                    * shift) for d in (0, 1)}
+                points.append((cpm * v, abs(turned[1]), cmath.phase(turned[1]),
+                               abs(turned[0]), cmath.phase(turned[0])))
+            if any(p[1] or p[3] for p in points):
+                tables[k] = points
+        return tables, delay + shift, used
 
-    cmd_CALIBRATE_help = ("Calibrate torque ripple correction for an X/Y "
-                          "motor with the accelerometer (STEPPER, "
-                          "HARMONICS, SPEEDS or SPEEDS=AUTO, ROUNDS, "
-                          "PASSES, SAVE)")
+    cmd_CALIBRATE_help = ("Calibrate the VFA correction for an X/Y motor "
+                          "with the accelerometer: every harmonic at once at "
+                          "each speed, then the current loop delay (STEPPER, "
+                          "HARMONICS, SPEEDS, ROUNDS, PASSES, SAVE)")
     def cmd_CALIBRATE(self, gcmd):
         name, mclib = self._motor(gcmd)
-        harmonics = self._harmonics(gcmd, '2,4,6,8')
+        ks = self._harmonics(gcmd, '1,2,4,6,8')
         rounds = gcmd.get_int('ROUNDS', 2, minval=1, maxval=5)
         passes = gcmd.get_int('PASSES', self.passes, minval=1, maxval=10)
         raw = gcmd.get('SPEEDS', ",".join("%g" % v for v in self.speeds))
-        auto = raw.strip().lower() == 'auto'
-        if not auto:
-            try:
-                fixed = sorted(float(v) for v in raw.split(",") if v.strip())
-            except ValueError:
-                fixed = []
-            if not fixed or len(fixed) > 6 or any(
-                    v < MIN_MOTOR_SPEED or v > MAX_MOTOR_SPEED for v in fixed):
-                raise gcmd.error("SPEEDS: AUTO, or at most 6, each %g to %g"
-                                 " mm/s" % (MIN_MOTOR_SPEED, MAX_MOTOR_SPEED))
+        try:
+            speeds = sorted(float(v) for v in raw.split(",") if v.strip())
+        except ValueError:
+            speeds = []
+        if not speeds or len(speeds) > MAX_POINTS or any(
+                v < MIN_MOTOR_SPEED or v > MAX_MOTOR_SPEED for v in speeds):
+            raise gcmd.error("SPEEDS: at most %d, each %g to %g mm/s"
+                             % (MAX_POINTS, MIN_MOTOR_SPEED, MAX_MOTOR_SPEED))
         self._check_homed(gcmd)
-        sweep_speeds = self._sweep_speeds(gcmd) if auto else None
         previous = mclib.get_ripple()
+        previous_delay = mclib.get_vfa_delay()
 
         def restore():
-            for k in harmonics:
+            mclib.set_vfa_delay(previous_delay)
+            for k in ks:
                 mclib.set_ripple_table(k, previous.get(k, []))
 
         def run():
             saved_passes, self.passes = self.passes, passes
             try:
-                plan = {k: fixed for k in harmonics} if not auto else {}
-                if auto:
-                    # Pick speeds from the motor's own vibration, with the
-                    # harmonics being calibrated left uncorrected
-                    for k in harmonics:
-                        mclib.set_ripple_table(k, [])
-                    gcmd.respond_info("Finding calibration speeds for %s"
-                                      % (name,))
-                    rows = self._sweep(name, mclib, sweep_speeds, harmonics, 1)
-                    for k in harmonics:
-                        plan[k] = pick_speeds(rows, k, MAX_POINTS)
-                        if not plan[k]:
-                            gcmd.respond_info(
-                                "%s harmonic %d: not clearly above noise at"
-                                " any speed, left as it was" % (name, k))
-                            mclib.set_ripple_table(k, previous.get(k, []))
-                kept = 0
-                for k in harmonics:
-                    if plan[k]:
-                        if auto:
-                            gcmd.respond_info(
-                                "%s harmonic %d at %s mm/s" % (
-                                    name, k, ", ".join("%g" % v
-                                                       for v in plan[k])))
-                        kept += self._calibrate_harmonic(
-                            gcmd, name, mclib, k, rounds, plan[k],
-                            previous.get(k, []))
-                return kept, plan
+                tables, delay, used = self._calibrate(gcmd, name, mclib, ks,
+                                                      speeds, rounds)
+                if not tables:
+                    return False
+                # Delay and tables go together, so the whole new set is
+                # measured against the whole set it replaces
+                new = self._vibration(name, mclib, ks, used, tables, delay)
+                old = self._vibration(name, mclib, ks, used, previous,
+                                      previous_delay)
+                better = new < (1. - MIN_GAIN / 2.) * old
+                gcmd.respond_info(
+                    "%s harmonics %s over %s mm/s: new %.1f nm, previous "
+                    "%.1f nm; %s" % (name, ",".join(map(str, ks)),
+                                     ", ".join("%g" % v for v in used),
+                                     new * 1e6, old * 1e6,
+                                     "keeping the new correction" if better
+                                     else "keeping the previous correction"))
+                if not better:
+                    return False
+                mclib.set_vfa_delay(delay)
+                for k in ks:
+                    mclib.set_ripple_table(k, tables.get(k, []))
+                return True
             finally:
                 self.passes = saved_passes
 
         try:
-            kept, plan = self._with_fans(run)
+            kept = self._with_fans(run)
         except Exception:
             restore()
             raise
         if not kept:
             restore()
             raise gcmd.error(
-                "%s ripple calibration didn't reduce the vibration anywhere; "
-                "kept the previous correction and saved nothing (check the "
+                "%s VFA calibration didn't reduce the vibration; kept the "
+                "previous correction and saved nothing (check the "
                 "accelerometer and that the board fans are held)" % (name,))
         if gcmd.get_int('SAVE', 1):
-            configfile = self.printer.lookup_object('configfile')
-            for k in harmonics:
-                if not plan.get(k):
-                    continue
-                val = mclib.ripple_config_value(k)
-                if val is not None:
-                    configfile.set('mclib ' + name, 'ripple_%d' % (k,), val)
-            gcmd.respond_info("Run SAVE_CONFIG to keep the %s ripple "
+            mclib.save_vfa(ks)
+            gcmd.respond_info("Run SAVE_CONFIG to keep the %s VFA "
                               "correction" % (name,))
 
     cmd_MEASURE_help = ("Report the vibration at the electrical harmonics "
@@ -559,65 +577,6 @@ class MCLibRipple:
         if path:
             lines.append("Every speed: %s" % (path,))
         gcmd.respond_info("\n".join(lines))
-
-    # Does the firmware's own load angle see the ripple?
-    def _observer_point(self, name, mclib, speed, k, c, passes):
-        """Accelerometer (complex vector, mm) and load angle (complex,
-        electrical rad) of harmonic k per direction, with correction c."""
-        self._set(mclib, k, c)
-        mclib.arm_harmonics()
-        m = self._measure(name, mclib, speed, [k], passes)
-        h = mclib.read_harmonics()
-        return {d: (m[d][k][0], h[(d, k)][0]) for d in (0, 1)}
-
-    cmd_OBSERVER_CHECK_help = ("Compare the firmware's load angle with the "
-                               "accelerometer at one harmonic, with and "
-                               "without a correction probe (STEPPER, SPEED, "
-                               "HARMONIC, PROBE in A)")
-    def cmd_OBSERVER_CHECK(self, gcmd):
-        name, mclib = self._motor(gcmd)
-        if not mclib.has_harmonics():
-            raise gcmd.error("%s: firmware has no load angle analysis"
-                             % (name,))
-        speed = gcmd.get_float('SPEED', 40., minval=MIN_MOTOR_SPEED,
-                               maxval=MAX_MOTOR_SPEED)
-        k = gcmd.get_int('HARMONIC', 4, minval=1, maxval=HARMONIC_COUNT)
-        probe = gcmd.get_float('PROBE', .03, above=0., maxval=MAX_AMP)
-        passes = gcmd.get_int('PASSES', self.passes, minval=1, maxval=10)
-        self._check_homed(gcmd)
-        previous = mclib.get_ripple()
-        cpm = self._cycles_per_mm(mclib)
-
-        def run():
-            out = []
-            for c in (0j, probe, 1j * probe):
-                out.append(self._observer_point(
-                    name, mclib, speed, k, {0: c, 1: c}, passes))
-            return out
-        try:
-            base, pr, pi = self._with_fans(run)
-        finally:
-            mclib.set_ripple_table(k, previous.get(k, []))
-        # load angle to motor displacement: one electrical period is
-        # 1/cpm mm of belt
-        to_nm = 1e6 / (2. * math.pi * cpm)
-        lines = ["%s h%d at %g mm/s, probe %.3f A (nm):" % (
-            name, k, speed, probe)]
-        for d in (1, 0):
-            acc = [np.linalg.norm(x[d][0]) * 1e6 for x in (base, pr, pi)]
-            obs = [abs(x[d][1]) * to_nm for x in (base, pr, pi)]
-            # response to the probes: how each sensor's reading moves
-            dacc = [np.linalg.norm(x[d][0] - base[d][0]) * 1e6
-                    for x in (pr, pi)]
-            dobs = [abs(x[d][1] - base[d][1]) * to_nm for x in (pr, pi)]
-            lines.append(
-                "%s: accelerometer %.1f / %.1f / %.1f, moved %.1f %.1f;"
-                " load angle %.1f / %.1f / %.1f, moved %.1f %.1f" % (
-                    "forward" if d else "reverse", acc[0], acc[1], acc[2],
-                    dacc[0], dacc[1], obs[0], obs[1], obs[2], dobs[0],
-                    dobs[1]))
-        gcmd.respond_info("\n".join(lines))
-
 
 def load_config(config):
     return MCLibRipple(config)

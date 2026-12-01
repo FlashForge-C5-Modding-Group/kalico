@@ -17,14 +17,15 @@ RIPPLE_POINTS = 6
 RIPPLE_MAX_AMP = 0.1
 # A single-point correction is held at every speed below this frequency
 RIPPLE_FLAT_HZ = 10000.
+# Current command to current delay before calibration measures it: one 50 us
+# control period and half of one for the PWM (vfa_delay, in us)
+VFA_DEFAULT_DELAY_US = 75.
+VFA_MAX_DELAY_US = 1000.
 TIMING_RUN_FORMAT = (
     "mclib_timing_run oid=%c run_max=%u run_avg=%u run_samples=%u"
     " gap_max=%u missed=%u timer_max=%u own_max=%u serial_max=%u"
     " timer_steal=%u tick_steal=%u")
 steps = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7, 256: 8}
-# How the motor angle moves between steps (firmware without quadratic treats
-# it as linear)
-INTERPOLATION_MODES = {'linear': 1, 'quadratic': 2, 'quadratic_angle': 3}
 stepper_id = {'stepper_x':0, 'stepper_y':1, 'stepper_z':2, 'extruder':3}
 
 class MCLIB:
@@ -50,13 +51,10 @@ class MCLIB:
         self.run_current = int(run_current * 1000)
         self.hold_current = int(config.getfloat('hold_current', run_current, minval=0., maxval=run_current)* 1000)
         self.interpolate = config.getboolean('interpolate', True)
-        self.interpolation_mode = config.getchoice(
-            'interpolation_mode', INTERPOLATION_MODES, 'linear')
         # How early a compressed step may come (Kalico's default is 25 us);
         # less makes the step times the interpolation follows more exact
         self.step_error = config.getfloat('step_error', None, minval=0.000001,
                                           maxval=0.000025)
-        self.set_interpolation_cmd = None
         self.stall_threshold = int(config.getfloat('stall_threshold', self.bus_voltage, above=0.)* 1000)
         self.feedforward = config.getint('feedforward', 0, minval=0, maxval=100)
         # current PI bandwidth in percent of stock (1 kHz)
@@ -71,25 +69,47 @@ class MCLIB:
         self.td4_amp = int(config.getfloat('td4_amp', 0., minval=0., maxval=run_current)* 1000)
         self.td4_phase1 = int(config.getfloat('td4_phase1', 0.)* 1000)
         self.td4_phase2 = int(config.getfloat('td4_phase2', 0.)* 1000)  
-        # Torque ripple correction for harmonic k of the electrical angle:
-        # ripple_<k> = groups of electrical Hz, amp_fwd, phase_fwd, amp_rev,
-        # phase_rev (A, rad), in rising frequency
+        # VFA correction for harmonic k of the electrical angle: vfa_<k> =
+        # groups of electrical Hz, amp_fwd, phase_fwd, amp_rev, phase_rev
+        # (A, rad), in rising frequency: the current the motor should get,
+        # which the mainboard sends ahead of its current loop's lag
         self.ripple = {}
+        stale = []
         for k in range(1, RIPPLE_HARMONICS + 1):
-            vals = config.getfloatlist('ripple_%d' % (k,), None)
+            if config.get('ripple_%d' % (k,), None) is not None:
+                # Fitted before the mainboard compensated its current loop
+                stale.append(k)
+            vals = config.getfloatlist('vfa_%d' % (k,), None)
             if vals is None:
                 continue
             if not vals or len(vals) % 5 or len(vals) > 5 * RIPPLE_POINTS:
                 raise config.error(
-                    "ripple_%d needs groups of 5 values (Hz, amp_fwd, "
+                    "vfa_%d needs groups of 5 values (Hz, amp_fwd, "
                     "phase_fwd, amp_rev, phase_rev), at most %d"
                     % (k, RIPPLE_POINTS))
             points = [tuple(vals[i:i + 5]) for i in range(0, len(vals), 5)]
             if any(abs(p[1]) > RIPPLE_MAX_AMP or abs(p[3]) > RIPPLE_MAX_AMP
                    for p in points):
-                raise config.error("ripple_%d: amplitudes over %.2f A"
+                raise config.error("vfa_%d: amplitudes over %.2f A"
                                    % (k, RIPPLE_MAX_AMP))
             self.ripple[k] = points
+        # Old tables and no new ones: the motor runs on stock damping until
+        # it is calibrated again. Shown in Fluidd/Mainsail (and the
+        # OpenCreator dialog reads vfa_recalibrate) until then.
+        self.vfa_recalibrate = bool(stale) and not self.ripple
+        if self.vfa_recalibrate:
+            self.printer.lookup_object('configfile').runtime_warning(
+                "%s: VFA correction must be calibrated again. Its old tables"
+                " (ripple_%s) don't work with this mainboard firmware and are"
+                " ignored. Run VFA Motors (VFA_MOTORS), or"
+                " MCLIB_RIPPLE_CALIBRATE STEPPER=%s, then SAVE_CONFIG."
+                % (self.name, ", ripple_".join(str(k) for k in stale),
+                   self.name))
+        # Current command to current delay the correction runs ahead of (s)
+        self.vfa_delay = config.getfloat('vfa_delay', VFA_DEFAULT_DELAY_US,
+                                         minval=0., maxval=VFA_MAX_DELAY_US
+                                         ) * 1e-6
+        self.set_vfa_delay_cmd = None
         self.set_ripple_cmd = None
         self.calibrated_damping = {
             1: (self.td1_amp, self.td1_phase1, self.td1_phase2),
@@ -104,10 +124,6 @@ class MCLIB:
         gcode.register_mux_command("MCLIB_SET_CURRENT", "STEPPER", self.name,
                                    self.cmd_MCLIB_SET_CURRENT,
                                    desc=self.cmd_MCLIB_SET_CURRENT_help)
-        gcode.register_mux_command("MCLIB_SET_INTERPOLATION", "STEPPER",
-                                   self.name,
-                                   self.cmd_MCLIB_SET_INTERPOLATION,
-                                   desc=self.cmd_MCLIB_SET_INTERPOLATION_help)
 
         # Motion health (c5_motion_guard): totals since the last take_health()
         self.query_status_cmd = None
@@ -130,20 +146,14 @@ class MCLIB:
                                    self.cmd_MCLIB_SLIP_LOG,
                                    desc=self.cmd_MCLIB_SLIP_LOG_help)
 
-        self.set_injection_cmd = None
         self.set_feedforward_cmd = None
         self.set_pi_scale_cmd = None
-        self.arm_harmonics_cmd = self.query_harmonics_cmd = None
-        self.harmonics = {}
         gcode.register_mux_command("MCLIB_SET_BANDWIDTH", "STEPPER",
                                    self.name, self.cmd_MCLIB_SET_BANDWIDTH,
                                    desc=self.cmd_MCLIB_SET_BANDWIDTH_help)
         gcode.register_mux_command("MCLIB_SET_FEEDFORWARD", "STEPPER",
                                    self.name, self.cmd_MCLIB_SET_FEEDFORWARD,
                                    desc=self.cmd_MCLIB_SET_FEEDFORWARD_help)
-        gcode.register_mux_command("MCLIB_SET_INJECTION", "STEPPER", self.name,
-                                   self.cmd_MCLIB_SET_INJECTION,
-                                   desc=self.cmd_MCLIB_SET_INJECTION_help)
 
         self.set_resonance_damp_cmd = None
         if self.name != 'extruder':
@@ -177,7 +187,7 @@ class MCLIB:
             self.oid, self.stepper_name, self.motor_rs, self.motor_ls, self.motor_km))
 
         self.mcu.add_config_cmd("mclib_config_microstep oid=%d interpolate=%d mstep=%u" % (
-            self.oid, self.interpolation_mode if self.interpolate else 0,
+            self.oid, int(self.interpolate),
             self.microstep))
             
         self.mcu.add_config_cmd("mclib_set_current oid=%d run_current=%u hold_current=%u"% (
@@ -216,9 +226,6 @@ class MCLIB:
             if self.has_quality:
                 self.mcu.register_response(self._handle_quality,
                                            "mclib_quality", self.oid)
-        # Interpolation mode at run time; absent on older firmware
-        self.set_interpolation_cmd = self.mcu.try_lookup_command(
-            "mclib_set_interpolation oid=%c mode=%c")
         # Slip log; absent on older firmware
         self.query_slip_cmd = self.mcu.try_lookup_command(
             "mclib_query_slip_event oid=%c index=%c")
@@ -227,57 +234,68 @@ class MCLIB:
         if self.query_slip_cmd is not None:
             self.mcu.register_response(self._handle_slip_event,
                                        "mclib_slip_event", self.oid)
-        # Observer injection scale; absent on older firmware
-        self.set_injection_cmd = self.mcu.try_lookup_command(
-            "mclib_set_injection oid=%c scale=%u")
         self.set_feedforward_cmd = self.mcu.try_lookup_command(
             "mclib_set_feedforward oid=%c gain=%u")
         if self.set_feedforward_cmd is not None and self.feedforward:
             self.mcu.add_config_cmd("mclib_set_feedforward oid=%d gain=%u"
                                     % (self.oid, self.feedforward))
-        # Current bandwidth and the load angle analysis; absent on older
-        # firmware
+        # Current bandwidth; absent on older firmware
         self.set_pi_scale_cmd = self.mcu.try_lookup_command(
             "mclib_set_pi_scale oid=%c percent=%u")
         if self.set_pi_scale_cmd is not None and self.pi_scale != 100:
             self.mcu.add_config_cmd("mclib_set_pi_scale oid=%d percent=%u"
                                     % (self.oid, self.pi_scale))
-        self.arm_harmonics_cmd = self.mcu.try_lookup_command(
-            "mclib_arm_harmonics oid=%c")
-        self.query_harmonics_cmd = self.mcu.try_lookup_command(
-            "mclib_query_harmonics oid=%c dir=%c harmonic=%c")
-        if self.query_harmonics_cmd is not None:
-            self.mcu.register_response(self._handle_harmonics,
-                                       "mclib_harmonics", self.oid)
         if self.pi_scale != 100 and self.set_pi_scale_cmd is None:
             logging.warning("%s: current_bandwidth needs newer mainboard"
                             " firmware", self.name)
 
         if self.name != 'extruder':
-            # Older mainboard firmware has no ripple correction
-            self.set_ripple_cmd = self.mcu.try_lookup_command(
+            # The VFA correction needs the mainboard firmware that runs it
+            # ahead of the current loop
+            self.set_ripple_cmd = self.mcu.lookup_command(
                 "mclib_set_ripple oid=%c harmonic=%c dir=%c index=%c count=%c"
                 " freq=%u amp=%i phase=%i")
+            self.set_vfa_delay_cmd = self.mcu.lookup_command(
+                "mclib_set_vfa_delay oid=%c delay=%u")
+            self.set_resonance_damp_cmd = self.mcu.lookup_command(
+                "mclib_set_resonance_damp oid=%c tdx=%c amp=%u phase1=%u phase2=%u")
+            self.mcu.add_config_cmd("mclib_set_vfa_delay oid=%d delay=%u"
+                                    % (self.oid, self._delay_ns()))
             for tdx, (amp, phase1, phase2) in sorted(
                     self._stock_damping().items()):
                 self.mcu.add_config_cmd(
                     "mclib_set_resonance_damp oid=%d tdx=%d amp=%u"
                     " phase1=%u phase2=%u"
                     % (self.oid, tdx, amp, phase1, phase2))
+            for k in sorted(self.ripple):
+                for args in self._ripple_args(k):
+                    self.mcu.add_config_cmd(
+                        "mclib_set_ripple oid=%d harmonic=%d dir=%d"
+                        " index=%d count=%d freq=%d amp=%d phase=%d"
+                        % tuple([self.oid] + args))
 
-        if self.name != 'extruder':
-            self.set_resonance_damp_cmd = self.mcu.lookup_command(
-                "mclib_set_resonance_damp oid=%c tdx=%c amp=%u phase1=%u phase2=%u")
-            if self.set_ripple_cmd is not None:
-                for k in sorted(self.ripple):
-                    for args in self._ripple_args(k):
-                        self.mcu.add_config_cmd(
-                            "mclib_set_ripple oid=%d harmonic=%d dir=%d"
-                            " index=%d count=%d freq=%d amp=%d phase=%d"
-                            % tuple([self.oid] + args))
-            elif self.ripple:
-                logging.warning("%s: ripple correction needs newer mainboard"
-                                " firmware", self.name)
+    def _delay_ns(self):
+        return int(round(self.vfa_delay * 1e9))
+
+    def get_vfa_delay(self):
+        return self.vfa_delay
+
+    def set_vfa_delay(self, delay):
+        """Current command to current delay (s) the correction runs ahead of;
+        until restart unless saved."""
+        self.vfa_delay = min(max(delay, 0.), VFA_MAX_DELAY_US * 1e-6)
+        self.set_vfa_delay_cmd.send([self.oid, self._delay_ns()])
+
+    def save_vfa(self, harmonics):
+        """The delay and the tables of harmonics into the config for
+        SAVE_CONFIG."""
+        configfile = self.printer.lookup_object('configfile')
+        section = 'mclib ' + self.name
+        configfile.set(section, 'vfa_delay', "%.1f" % (self.vfa_delay * 1e6,))
+        for k in harmonics:
+            val = self.ripple_config_value(k)
+            if val is not None:
+                configfile.set(section, 'vfa_%d' % (k,), val)
 
     def _ripple_args(self, harmonic):
         points = self.ripple.get(harmonic, [])
@@ -300,6 +318,9 @@ class MCLIB:
 
     def has_ripple(self):
         return self.set_ripple_cmd is not None
+
+    def get_status(self, eventtime):
+        return {'vfa_recalibrate': self.vfa_recalibrate}
 
     def get_ripple(self):
         return {k: list(v) for k, v in self.ripple.items()}
@@ -435,34 +456,6 @@ class MCLIB:
         gcmd.respond_info("%s: %d slip events\n%s" % (
             self.name, len(lines), "\n".join(lines)))
 
-    # Load angle harmonics
-    def has_harmonics(self):
-        return self.query_harmonics_cmd is not None
-
-    def arm_harmonics(self):
-        self.arm_harmonics_cmd.send([self.oid])
-
-    def _handle_harmonics(self, params):
-        self.harmonics[(params['dir'], params['harmonic'])] = params
-
-    def read_harmonics(self):
-        """{(direction, harmonic): (complex electrical rad, samples)} of
-        the load angle since arm_harmonics(); direction 1 forward."""
-        self.harmonics = {}
-        for d in (0, 1):
-            for k in range(1, 9):
-                self.query_harmonics_cmd.send([self.oid, d, k])
-                for _ in range(20):
-                    if (d, k) in self.harmonics:
-                        break
-                    self.reactor.pause(self.reactor.monotonic() + 0.02)
-                else:
-                    raise self.printer.command_error(
-                        "%s: no load angle harmonic %d from the MCU"
-                        % (self.name, k))
-        return {key: (complex(p['c'], p['s']) * 1e-7, p['count'])
-                for key, p in self.harmonics.items()}
-
     cmd_MCLIB_SET_BANDWIDTH_help = ("Set the current controller bandwidth in"
                                     " percent of stock (PERCENT, 100 = 1 kHz)")
     def cmd_MCLIB_SET_BANDWIDTH(self, gcmd):
@@ -531,28 +524,6 @@ class MCLIB:
                     % (self.name, q['ripple'] / 1000., q['ripple_samples']))
         gcmd.respond_info(msg)
 
-    cmd_MCLIB_SET_INTERPOLATION_help = ("Set how the motor angle moves"
-                                        " between steps (MODE=linear or"
-                                        " quadratic)")
-    def cmd_MCLIB_SET_INTERPOLATION(self, gcmd):
-        if self.set_interpolation_cmd is None:
-            raise gcmd.error("%s: firmware has no mclib_set_interpolation"
-                             % (self.name,))
-        mode = gcmd.get('MODE').lower()
-        # off: no interpolation at all, for comparisons
-        modes = dict(INTERPOLATION_MODES, off=0)
-        if mode not in modes:
-            raise gcmd.error("MODE must be one of %s"
-                             % (", ".join(sorted(modes)),))
-        if not self.interpolate:
-            raise gcmd.error("%s: interpolate is off in [mclib %s]"
-                             % (self.name, self.name))
-        self.set_interpolation_cmd.send([self.oid, modes[mode]])
-        self.interpolation_mode = modes[mode]
-        gcmd.respond_info("%s: %s interpolation (until restart; set"
-                          " interpolation_mode in [mclib %s] to keep it)"
-                          % (self.name, mode, self.name))
-
     cmd_MCLIB_SET_FEEDFORWARD_help = ("Set the d-axis back-EMF and"
                                       " cross-coupling feedforward"
                                       " (percent, 0 = off)")
@@ -566,18 +537,6 @@ class MCLIB:
         gcmd.respond_info("%s: feedforward %d%% (until restart; set"
                           " feedforward in [mclib %s] to keep it)"
                           % (self.name, gain, self.name))
-
-    cmd_MCLIB_SET_INJECTION_help = ("Scale the observer's high-frequency"
-                                    " injection (percent, 100 = stock)"
-                                    " for bench experiments")
-    def cmd_MCLIB_SET_INJECTION(self, gcmd):
-        if self.set_injection_cmd is None:
-            raise gcmd.error("%s: firmware has no mclib_set_injection"
-                             % (self.name,))
-        scale = gcmd.get_int('SCALE', 100, minval=10, maxval=100)
-        self.set_injection_cmd.send([self.oid, scale])
-        gcmd.respond_info("%s: injection scale %d%% (until restart)"
-                          % (self.name, scale))
 
     def take_health(self):
         h, self.health = self.health, self._empty_health()
@@ -648,20 +607,12 @@ class MCLIB:
                                  "tables; CLEAR=1 removes them until restart,"
                                  " back to the stock damping)")
     def cmd_MCLIB_SET_RIPPLE(self, gcmd):
-        if self.set_ripple_cmd is None:
-            raise gcmd.error("Ripple correction needs newer mainboard "
-                             "firmware")
         harmonic = gcmd.get_int('HARMONIC', None, minval=1,
                                 maxval=RIPPLE_HARMONICS)
         if gcmd.get_int('SAVE', 0):
-            # Store the live tables for SAVE_CONFIG
-            configfile = self.printer.lookup_object('configfile')
-            for k in range(1, RIPPLE_HARMONICS + 1):
-                val = self.ripple_config_value(k)
-                if val is not None:
-                    configfile.set('mclib ' + self.name, 'ripple_%d' % (k,),
-                                   val)
-            gcmd.respond_info("Run SAVE_CONFIG to keep the %s ripple "
+            # Store the live tables and delay for SAVE_CONFIG
+            self.save_vfa(range(1, RIPPLE_HARMONICS + 1))
+            gcmd.respond_info("Run SAVE_CONFIG to keep the %s VFA "
                               "correction" % (self.name,))
             return
         if gcmd.get_int('CLEAR', 0):
@@ -674,11 +625,12 @@ class MCLIB:
                                  else "tables"))
             return
         if harmonic is None:
-            lines = ["%s ripple_%d: %s" % (self.name, k,
-                                           self.ripple_config_value(k))
-                     for k in sorted(self.ripple)]
-            gcmd.respond_info("\n".join(lines) or
-                              "%s: no ripple correction" % (self.name,))
+            lines = ["%s vfa_delay: %.1f us" % (self.name,
+                                                self.vfa_delay * 1e6)]
+            lines += ["%s vfa_%d: %s" % (self.name, k,
+                                         self.ripple_config_value(k))
+                      for k in sorted(self.ripple)]
+            gcmd.respond_info("\n".join(lines))
             return
         direction = gcmd.get_int('DIR', minval=0, maxval=1)
         amp = gcmd.get_float('AMP', minval=0., maxval=RIPPLE_MAX_AMP)

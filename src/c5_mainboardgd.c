@@ -238,7 +238,6 @@ command_mclib_config_microstep(uint32_t *args)
     motor->stop_timeout = prepared.stop_timeout;
     motor->crossover_threshold = prepared.crossover_threshold;
     motor->crossover_hysteresis = prepared.crossover_hysteresis;
-    motor->damping_threshold = prepared.damping_threshold;
     motor->slow_threshold = prepared.slow_threshold;
     irq_restore(flag);
 }
@@ -278,17 +277,8 @@ void
 command_mclib_set_resonance_damp(uint32_t *args)
 {
     struct c5_mclib_motor *motor = lookup_motor(args[0]);
-    uint_fast8_t slot = args[1] >> 1;
-    if (slot >= 3)
-        return;
-    struct c5_mclib_motor prepared;
-    c5_mclib_resonance(&prepared, args[1], args[2], args[3], args[4]);
     irqstatus_t flag = irq_save();
-    motor->resonance_amplitude[slot] = prepared.resonance_amplitude[slot];
-    motor->resonance_phase_forward[slot] =
-        prepared.resonance_phase_forward[slot];
-    motor->resonance_phase_reverse[slot] =
-        prepared.resonance_phase_reverse[slot];
+    c5_mclib_resonance(motor, args[1], args[2], args[3], args[4]);
     irq_restore(flag);
 }
 DECL_COMMAND(command_mclib_set_resonance_damp,
@@ -365,17 +355,6 @@ command_mclib_clear_slip_log(uint32_t *args)
 DECL_COMMAND(command_mclib_clear_slip_log, "mclib_clear_slip_log oid=%c");
 
 void
-command_mclib_set_interpolation(uint32_t *args)
-{
-    struct c5_mclib_motor *motor = lookup_motor(args[0]);
-    irqstatus_t flag = irq_save();
-    c5_mclib_interpolation(motor, args[1]);
-    irq_restore(flag);
-}
-DECL_COMMAND(command_mclib_set_interpolation,
-             "mclib_set_interpolation oid=%c mode=%c");
-
-void
 command_mclib_query_timing(uint32_t *args)
 {
     uint8_t oid = args[0];
@@ -430,17 +409,6 @@ command_mclib_config_slip(uint32_t *args)
 DECL_COMMAND(command_mclib_config_slip, "mclib_config_slip oid=%c mode=%c");
 
 void
-command_mclib_set_injection(uint32_t *args)
-{
-    struct c5_mclib_motor *motor = lookup_motor(args[0]);
-    irqstatus_t flag = irq_save();
-    c5_mclib_injection_scale(motor, args[1]);
-    irq_restore(flag);
-}
-DECL_COMMAND(command_mclib_set_injection,
-             "mclib_set_injection oid=%c scale=%u");
-
-void
 command_mclib_set_feedforward(uint32_t *args)
 {
     struct c5_mclib_motor *motor = lookup_motor(args[0]);
@@ -463,38 +431,6 @@ DECL_COMMAND(command_mclib_set_pi_scale,
              "mclib_set_pi_scale oid=%c percent=%u");
 
 void
-command_mclib_arm_harmonics(uint32_t *args)
-{
-    struct c5_mclib_motor *motor = lookup_motor(args[0]);
-    irqstatus_t flag = irq_save();
-    c5_mclib_arm_harmonics(motor);
-    irq_restore(flag);
-}
-DECL_COMMAND(command_mclib_arm_harmonics, "mclib_arm_harmonics oid=%c");
-
-// Mean load angle harmonic (cos, sin) in 1e-7 electrical radians. One
-// reply per query: a burst of replies overflows the transmit buffer.
-void
-command_mclib_query_harmonics(uint32_t *args)
-{
-    uint8_t oid = args[0], dir = args[1] ? 1u : 0u, harmonic = args[2];
-    struct c5_mclib_motor *motor = lookup_motor(oid);
-    if (harmonic < 1u || harmonic > C5_ANALYZE_HARMONICS)
-        shutdown("Invalid mclib harmonic");
-    float c[C5_ANALYZE_HARMONICS], s[C5_ANALYZE_HARMONICS];
-    uint32_t n;
-    irqstatus_t flag = irq_save();
-    c5_mclib_take_harmonics(motor, dir, c, s, &n);
-    irq_restore(flag);
-    float scale = n ? 2.0f * 1e7f / (float)n : 0.0f;
-    sendf("mclib_harmonics oid=%c dir=%c harmonic=%c count=%u c=%i s=%i",
-          oid, dir, harmonic, n, (int32_t)(c[harmonic - 1u] * scale),
-          (int32_t)(s[harmonic - 1u] * scale));
-}
-DECL_COMMAND(command_mclib_query_harmonics,
-             "mclib_query_harmonics oid=%c dir=%c harmonic=%c");
-
-void
 command_mclib_set_ripple(uint32_t *args)
 {
     struct c5_mclib_motor *motor = lookup_motor(args[0]);
@@ -506,3 +442,14 @@ command_mclib_set_ripple(uint32_t *args)
 DECL_COMMAND(command_mclib_set_ripple,
              "mclib_set_ripple oid=%c harmonic=%c dir=%c index=%c count=%c"
              " freq=%u amp=%i phase=%i");
+
+void
+command_mclib_set_vfa_delay(uint32_t *args)
+{
+    struct c5_mclib_motor *motor = lookup_motor(args[0]);
+    irqstatus_t flag = irq_save();
+    c5_mclib_vfa_delay(motor, args[1]);
+    irq_restore(flag);
+}
+DECL_COMMAND(command_mclib_set_vfa_delay,
+             "mclib_set_vfa_delay oid=%c delay=%u");

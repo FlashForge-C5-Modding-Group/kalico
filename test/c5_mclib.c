@@ -650,21 +650,13 @@ test_xy_crossover_resonance_and_limits(void)
             struct c5_mclib_output base_out, damped_out;
             uint8_t tdx = slots[i];
 
-            now = prepare_xy_period(&baseline, direction, 2467);
-            prepare_xy_period(&damped, direction, 2467);
-            c5_mclib_resonance(&damped, tdx, 500, 300, 1700);
-            c5_mclib_update(&baseline, now, 0.0f, 0.0f, &base_out);
-            c5_mclib_update(&damped, now, 0.0f, 0.0f, &damped_out);
-            CHECK(outputs_equal(&base_out, &damped_out),
-                  "TDX compensation must be off at period 2467");
-
             now = prepare_xy_period(&baseline, direction, 2468);
             prepare_xy_period(&damped, direction, 2468);
             c5_mclib_resonance(&damped, tdx, 500, 300, 1700);
             c5_mclib_update(&baseline, now, 0.0f, 0.0f, &base_out);
             c5_mclib_update(&damped, now, 0.0f, 0.0f, &damped_out);
             CHECK(!outputs_equal(&base_out, &damped_out),
-                  "TDX slots 1/2/4 must affect period 2468");
+                  "TDX slots 1/2/4 must affect the output");
 
             struct c5_mclib_motor selected_phase, unselected_phase;
             struct c5_mclib_output selected_out, unselected_out;
@@ -950,6 +942,17 @@ test_next_step_interpolation(void)
                        phase_angle(phase - inc + 1), 1e-6f);
 }
 
+// The correction for one table harmonic, as vfa_correction sends it: lead
+// for the current loop, angle run ahead by the delay
+static float
+compensated(const struct c5_mclib_motor *m, float k, float omega, float sp,
+            float cp)
+{
+    float x = k * omega * m->inductance / m->d_pi.kp;
+    float angle = k * (m->command_angle + omega * m->vfa_delay);
+    return (sp - x * cp) * sinf(angle) + (cp + x * sp) * cosf(angle);
+}
+
 static void
 test_ripple_correction(void)
 {
@@ -958,10 +961,12 @@ test_ripple_correction(void)
     // exponent 4: 64 steps per electrical cycle, so 20000-tick steps at
     // 100MHz run the electrical angle at 100e6 / (20000 * 64) = 78.125 Hz
     const uint32_t period = 20000;
+    const float omega = 2.0f * (float)M_PI * 78.125f;
 
     setup_z(&m, 1000, 1000);
     c5_mclib_direction(&m, 1);
     c5_mclib_enable(&m, 0);
+    expect_float_close("default delay", m.vfa_delay, 75e-6f, 1e-9f);
     c5_mclib_ripple(&m, 4, 1, 0, 1, 50000, 50, 0);
     CHECK(m.ripple_active, "a ripple table turns correction on");
     c5_mclib_update(&m, 20, 0.0f, 0.0f, &out);
@@ -971,36 +976,45 @@ test_ripple_correction(void)
     uint32_t now = step_many(&m, 0, period, 3);
     c5_mclib_next_step(&m, now + period, C5_NEXT_AT);
     c5_mclib_update(&m, now, 0.0f, 0.0f, &out);
-    // A single point applies at every speed (calibration probes use it)
-    expect_float_close("one point applies at any speed", m.reference_d,
-                       -0.05f * sinf(4.0f * m.command_angle), 2e-4f);
-    // Past a table's last point (40, 50 Hz): faded out by 55 Hz
-    c5_mclib_ripple(&m, 4, 1, 0, 2, 40000, 50, 0);
+    expect_float_close("one point, compensated", m.reference_d,
+                       -compensated(&m, 4.0f, omega, 0.05f, 0.0f), 3e-4f);
+
+    // The delay runs the angle ahead; with none, only the lead is left
+    c5_mclib_vfa_delay(&m, 0);
+    c5_mclib_update(&m, now + 1, 0.0f, 0.0f, &out);
+    float x = 4.0f * omega * m.inductance / m.d_pi.kp;
+    float angle = 4.0f * m.command_angle;
+    expect_float_close("lead without delay", m.reference_d,
+                       -0.05f * (sinf(angle) + x * cosf(angle)), 3e-4f);
+    CHECK(x > 0.05f, "the lead must be measurable at 78 Hz");
+    c5_mclib_vfa_delay(&m, 120000);
+    expect_float_close("delay in ns", m.vfa_delay, 120e-6f, 1e-9f);
+
+    // Past a table's last point (40, 50 Hz) its last value holds
+    c5_mclib_ripple(&m, 4, 1, 0, 2, 40000, 30, 0);
     c5_mclib_ripple(&m, 4, 1, 1, 2, 50000, 50, 0);
-    c5_mclib_update(&m, now + 1, 0.0f, 0.0f, &out);
-    expect_float_close("faded out past the last point", m.reference_d,
-                       0.0f, 1e-9f);
-    // Below a table's first point (100, 200 Hz): 78.125 Hz fades to 56.25%
+    c5_mclib_update(&m, now + 2, 0.0f, 0.0f, &out);
+    expect_float_close("last point holds above the table", m.reference_d,
+                       -compensated(&m, 4.0f, omega, 0.05f, 0.0f), 3e-4f);
+    // Below a table's first point (100, 200 Hz) its first value holds
     c5_mclib_ripple(&m, 4, 1, 0, 2, 100000, 50, 0);
-    c5_mclib_ripple(&m, 4, 1, 1, 2, 200000, 50, 0);
-    c5_mclib_update(&m, now + 1, 0.0f, 0.0f, &out);
-    expect_float_close("fading below the first point", m.reference_d,
-                       -0.05f * 0.5625f * sinf(4.0f * m.command_angle),
-                       2e-4f);
+    c5_mclib_ripple(&m, 4, 1, 1, 2, 200000, 30, 0);
+    c5_mclib_update(&m, now + 3, 0.0f, 0.0f, &out);
+    expect_float_close("first point holds below the table", m.reference_d,
+                       -compensated(&m, 4.0f, omega, 0.05f, 0.0f), 3e-4f);
 
     // Two points: 60 Hz 50 mA at 0, 100 Hz 50 mA at pi/2; 78.125 Hz is
     // 45% of the way, so sin part 27.5 mA and cos part 22.5 mA
     c5_mclib_ripple(&m, 4, 1, 0, 2, 60000, 50, 0);
     c5_mclib_ripple(&m, 4, 1, 1, 2, 100000, 50, 1571);
-    c5_mclib_update(&m, now + 2, 0.0f, 0.0f, &out);
-    float x = 4.0f * m.command_angle;
-    float expected = -(0.0275f * sinf(x) + 0.0225f * cosf(x));
+    c5_mclib_update(&m, now + 4, 0.0f, 0.0f, &out);
     expect_float_close("interpolated correction", m.reference_d,
-                       expected, 3e-4f);
+                       -compensated(&m, 4.0f, omega, 0.0275f, 0.0225f),
+                       3e-4f);
 
     // Reverse has its own (empty) table
     c5_mclib_direction(&m, 0);
-    c5_mclib_update(&m, now + 3, 0.0f, 0.0f, &out);
+    c5_mclib_update(&m, now + 5, 0.0f, 0.0f, &out);
     expect_float_close("reverse table empty", m.reference_d, 0.0f, 1e-9f);
 
     c5_mclib_ripple(&m, 4, 1, 0, 0, 0, 0, 0);
@@ -1021,25 +1035,31 @@ test_ripple_replaces_stock_damping(void)
     c5_mclib_direction(&m, 1);
     c5_mclib_enable(&m, 0);
     c5_mclib_resonance(&m, 4, 40, 0, 0);
+    CHECK(m.ripple_active, "stock damping alone turns correction on");
     uint32_t now = step_many(&m, 0, period, 3);
     c5_mclib_next_step(&m, now + period, C5_NEXT_AT);
     c5_mclib_update(&m, now, 0.0f, 0.0f, &out);
-    float stock = m.reference_d;
-    CHECK(fabsf(stock) > 1e-4f, "stock damping applies without a table");
+    // Stock damping is as it always was: no lead, no delay
+    expect_float_close("stock damping applies without a table",
+                       m.reference_d, -0.04f * sinf(4.0f * m.command_angle),
+                       2e-4f);
 
-    // A zero-amplitude table covering this speed takes harmonic 4 over
-    c5_mclib_ripple(&m, 4, 1, 0, 2, 50000, 0, 0);
-    c5_mclib_ripple(&m, 4, 1, 1, 2, 100000, 0, 0);
-    c5_mclib_update(&m, now + 1, 0.0f, 0.0f, &out);
-    expect_float_close("table covering the speed replaces stock",
-                       m.reference_d, 0.0f, 1e-9f);
-
-    // Well above the table, stock is back
+    // A zero table takes harmonic 4 over at every speed, even far outside
+    // its points
     c5_mclib_ripple(&m, 4, 1, 0, 2, 10000, 0, 0);
     c5_mclib_ripple(&m, 4, 1, 1, 2, 20000, 0, 0);
+    c5_mclib_update(&m, now + 1, 0.0f, 0.0f, &out);
+    expect_float_close("a table replaces stock damping", m.reference_d,
+                       0.0f, 1e-9f);
+
+    // Clearing the table hands harmonic 4 back to stock damping
+    c5_mclib_ripple(&m, 4, 1, 0, 0, 0, 0, 0);
     c5_mclib_update(&m, now + 2, 0.0f, 0.0f, &out);
-    CHECK(fabsf(m.reference_d) > 1e-4f,
-          "stock damping returns above the table");
+    expect_float_close("stock damping returns without the table",
+                       m.reference_d, -0.04f * sinf(4.0f * m.command_angle),
+                       2e-4f);
+    c5_mclib_resonance(&m, 4, 0, 0, 0);
+    CHECK(!m.ripple_active, "no table and no damping turns it off");
 }
 
 static void
