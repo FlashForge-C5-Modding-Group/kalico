@@ -34,19 +34,8 @@ feedforward don't change it. Lower gains track the current worse as the motor's 
 bandwidth (1.24 Hz per mm/s on X/Y). At 50%, the 4th-harmonic torque ripple at 60 mm/s was 12 dB louder, and
 high speeds need the full gains.
 
-So the bandwidth can follow the speed: `current_bandwidth_slow` up to `current_bandwidth_slow_speed`
-(default 150 mm/s), blended to `current_bandwidth` at `current_bandwidth_fast_speed` (default 250 mm/s).
-Speeds are motor belt speeds. On CoreXY a pure X or Y move turns both motors at that speed, while a diagonal
-move turns one at up to 1.41 times it. To try it live:
-
-    MCLIB_SET_BANDWIDTH STEPPER=stepper_x PERCENT=100 SLOW=50 SLOW_SPEED=150 FAST_SPEED=250
-
-Do the same for `stepper_y`. `PERCENT` on its own sets one bandwidth for all speeds again. To keep it:
-
-    [mclib stepper_x]
-    current_bandwidth_slow: 50
-
-Add the same under `[mclib stepper_y]`, with the speed options if the defaults don't suit.
+A speed schedule (lower gains only at slow speed) was tried and removed: the mainboard stopped responding
+mid-print with it running.
 
 ## Microsteps
 

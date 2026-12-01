@@ -463,18 +463,6 @@ DECL_COMMAND(command_mclib_set_pi_scale,
              "mclib_set_pi_scale oid=%c percent=%u");
 
 void
-command_mclib_set_pi_schedule(uint32_t *args)
-{
-    struct c5_mclib_motor *motor = lookup_motor(args[0]);
-    irqstatus_t flag = irq_save();
-    c5_mclib_pi_schedule(motor, args[1], args[2], args[3], args[4]);
-    irq_restore(flag);
-}
-DECL_COMMAND(command_mclib_set_pi_schedule,
-             "mclib_set_pi_schedule oid=%c slow=%u fast=%u slow_hz=%u"
-             " fast_hz=%u");
-
-void
 command_mclib_arm_harmonics(uint32_t *args)
 {
     struct c5_mclib_motor *motor = lookup_motor(args[0]);

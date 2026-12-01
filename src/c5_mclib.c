@@ -922,27 +922,6 @@ commanded_omega(const struct c5_mclib_motor *m)
     return m->direction ? omega : -omega;
 }
 
-// The gain schedule follows speed changes (~5 ms at 20 kHz), not the
-// step-to-step jitter of the period
-#define PI_SPEED_LP 0.01f
-
-// Lower gains pass less current-sensor noise to the motor (an audible
-// whine at slow speed) but track the current worse as the electrical
-// frequency nears the bandwidth, so blend toward the fast gains with speed.
-// pi_update integrates ki*error, so changing gains doesn't step the output.
-C5_FAST static void
-pi_schedule_update(struct c5_mclib_motor *m)
-{
-    float hz = __builtin_fabsf(commanded_omega(m)) * (1.0f / ANGLE_TAU);
-    m->pi_speed_lp += PI_SPEED_LP * (hz - m->pi_speed_lp);
-    float x = (m->pi_speed_lp - m->pi_slow_hz)
-        / (m->pi_fast_hz - m->pi_slow_hz);
-    x = clip_upper_lower(x, 0.0f, 1.0f);
-    float s = m->pi_slow + x * (m->pi_fast - m->pi_slow);
-    m->d_pi.kp = m->q_pi.kp = m->pi_kp_base * s;
-    m->d_pi.ki = m->q_pi.ki = m->pi_ki_base * s;
-}
-
 // Angle error below the fast-move speed, from the back-EMF estimate with its
 // standstill part taken out. Returns 0 when it can't be trusted.
 C5_FAST static uint8_t
@@ -1425,8 +1404,6 @@ c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
         run_state_update(m, initial_error);
     if (m->mode == MODE_HOLD)
         hold_current_update(m);
-    if (m->pi_scheduled)
-        pi_schedule_update(m);
 
     float sine, cosine;
     if (m->axis < 2u && m->fast_mode)
@@ -1528,42 +1505,20 @@ c5_mclib_take_timing(struct c5_mclib_motor *m,
     m->timing.ripple_samples = 0;
 }
 
-C5_FAST static float
-pi_scale_factor(uint32_t percent)
+C5_FAST void
+c5_mclib_pi_scale(struct c5_mclib_motor *m, uint32_t percent)
 {
     if (percent < 25u)
         percent = 25u;
     if (percent > 400u)
         percent = 400u;
-    return (float)percent / 100.0f;
-}
-
-C5_FAST void
-c5_mclib_pi_scale(struct c5_mclib_motor *m, uint32_t percent)
-{
     if (m->pi_kp_base == 0.0f) {
         m->pi_kp_base = m->d_pi.kp;
         m->pi_ki_base = m->d_pi.ki;
     }
-    m->pi_scheduled = 0u;
-    float s = pi_scale_factor(percent);
+    float s = (float)percent / 100.0f;
     m->d_pi.kp = m->q_pi.kp = m->pi_kp_base * s;
     m->d_pi.ki = m->q_pi.ki = m->pi_ki_base * s;
-}
-
-C5_FAST void
-c5_mclib_pi_schedule(struct c5_mclib_motor *m, uint32_t slow, uint32_t fast,
-                     uint32_t slow_hz, uint32_t fast_hz)
-{
-    c5_mclib_pi_scale(m, fast);
-    if (slow == fast || fast_hz <= slow_hz)
-        return;
-    m->pi_slow = pi_scale_factor(slow);
-    m->pi_fast = pi_scale_factor(fast);
-    m->pi_slow_hz = (float)slow_hz;
-    m->pi_fast_hz = (float)fast_hz;
-    m->pi_speed_lp = 0.0f;
-    m->pi_scheduled = 1u;
 }
 
 C5_FAST void
