@@ -477,6 +477,12 @@ class VirtualSD:
         pos = gcmd.get_int("S", minval=0)
         self.file_position = pos
 
+    def note_resumed_print(self):
+        # A print resumed partway (power-loss recovery) already ran its
+        # automatic Creator 5 start: don't run it again, but still run the
+        # automatic end at EOF, which only follows a start
+        self.creator5_start_done = True
+
     def cmd_M27(self, gcmd):
         # Report SD print status
         if self.current_file is None:

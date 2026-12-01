@@ -356,6 +356,7 @@ class PowerLossRecovery:
         self.gcode.run_script_from_command('M23 %s' % filename)
         self._restore_print_stats(print_stats, state)
         self.gcode.run_script_from_command('M26 S%d' % file_position)
+        virtual_sdcard.note_resumed_print()
         self._arm_next_print = True
         self.gcode.run_script_from_command('M24')
         self._write_state({'in_progress': False})

@@ -562,6 +562,18 @@ class VirtualSDEOFTests(unittest.TestCase):
         self.assertEqual(commands.count('C5_PRINT_STOP'), 1)
         sd.print_stats.note_complete.assert_called_once()
 
+    def test_resumed_print_runs_end_but_not_start(self):
+        # Power-loss recovery loads the file and seeks past the start
+        text = 'M109 S220\nG1 X10\nG1 X20\n'
+        sd = self.make_sd(text)
+        sd.auto_creator5_start = True
+        sd.file_position = text.index('G1 X20')
+        sd.note_resumed_print()
+        sd.work_handler(0.)
+        commands = [c.args[0] for c in sd.gcode.run_script.call_args_list]
+        self.assertEqual(commands, ['G1 X20', 'C5_PRINT_STOP'])
+        sd.print_stats.note_complete.assert_called_once()
+
     def test_cancel_does_not_run_normal_end(self):
         sd = self.make_sd('M109 S220\nG1 X10\nG1 X20')
         sd.auto_creator5_start = True
