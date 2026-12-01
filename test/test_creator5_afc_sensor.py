@@ -56,19 +56,18 @@ class Creator5AfcSensorTest(unittest.TestCase):
 
     def test_refill_cancels_pending_creator5_distance_alert(self):
         callback = load_method('AFC_extruder.py', 'AFCExtruder',
-                               'tool_start_callback')
+                               '_creator5_pause_after_distance',
+                               {'RunoutHelper': mock.Mock()})
         source = mock.Mock()
-        source.creator5_tool_index = 0
-        source.runout_distance = 350.
-        source.tc_unit_name = None
-        source.fila_tool_start.runout_helper.runout_distance_timer = object()
-        source.fila_tool_start.runout_helper.event_delay = 3.
-        source.reactor.monotonic.return_value = 10.
+        helper = source.fila_tool_start.runout_helper
+        helper.filament_present = True
+        helper.event_delay = 3.
+        source.reactor.NEVER = 9999.
 
-        callback(source, 10., True)
+        self.assertEqual(callback(source, 10.), 9999.)
 
-        source.fila_tool_start.runout_helper.reset_runout_distance_info.assert_called_once()
-        self.assertEqual(source.fila_tool_start.runout_helper.min_event_systime, 13.)
+        helper.reset_runout_distance_info.assert_called_once()
+        self.assertEqual(helper.min_event_systime, 13.)
 
     def test_infinite_spool_changes_to_selected_loaded_head(self):
         runout = load_method('AFC_lane.py', 'AFCLane',

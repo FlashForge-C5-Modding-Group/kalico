@@ -39,6 +39,9 @@ except: raise error("Error when trying to import AFC_utils.ERROR_STR\n{trace}".f
 try: from extras.AFC_utils import add_filament_switch, VirtualFilamentSensor, PollingEndstopWrapper
 except: raise error(ERROR_STR.format(import_lib="AFC_utils", trace=traceback.format_exc()))
 
+try: from extras.filament_switch_sensor import RunoutHelper
+except: raise error(ERROR_STR.format(import_lib="filament_switch_sensor", trace=traceback.format_exc()))
+
 try: from extras.AFC_lane import AFCLane, AFCU1Lane
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
 
@@ -340,6 +343,7 @@ class AFCExtruder:
                     # extruder. A tool change during the delay must not count
                     # another tool's filament toward this tool's runout.
                     self.fila_tool_start.get_extruder_pos = self._creator5_sensor_extruder_pos
+                    self.fila_tool_start.runout_helper._pause_after_distance = self._creator5_pause_after_distance
                 buttons.register_buttons([self.tool_start], self.tool_start_callback)
         elif self.filament_sensor_name is not None:
             filament_motion_name = f"filament_motion_sensor {self.filament_sensor_name}"
@@ -615,6 +619,15 @@ class AFCExtruder:
         print_time = self.printer.lookup_object("mcu").estimated_print_time(eventtime)
         return self.toolhead_extruder.find_past_position(print_time)
 
+    def _creator5_pause_after_distance(self, eventtime):
+        helper = self.fila_tool_start.runout_helper
+        if helper.filament_present:
+            # Only a debounced reinsertion can cancel the pending alert.
+            helper.reset_runout_distance_info()
+            helper.min_event_systime = eventtime + helper.event_delay
+            return self.reactor.NEVER
+        return RunoutHelper._pause_after_distance(helper, eventtime)
+
     def handle_start_runout( self, eventtime):
         """
         Callback function for tool start runout, this is different than `tool_start_callback` function as this function
@@ -654,13 +667,6 @@ class AFCExtruder:
         :param eventtime: Event time from the button press
         :param state: Boolean indicating sensor state (True = filament present, False = runout)
         """
-        if (state and getattr(self, "creator5_tool_index", None) is not None
-                and self.runout_distance > 0):
-            # A refill before the distance expires cancels the pending alert.
-            helper = self.fila_tool_start.runout_helper
-            if helper.runout_distance_timer is not None:
-                helper.reset_runout_distance_info()
-                helper.min_event_systime = self.reactor.monotonic() + helper.event_delay
         if self.tc_unit_name and self.is_standalone():
             if state != self.tool_start_state:
                 self.tc_lane._load_state = state
