@@ -242,6 +242,8 @@ class AFCExtruder:
         self.buffer_name                = config.get('buffer', None)                                                    # Buffer to use for extruder, this variable can be overridden per lane
         self.enable_sensors_in_gui      = config.getboolean("enable_sensors_in_gui",    self.afc.enable_sensors_in_gui) # Set to True toolhead sensors switches as filament sensors in mainsail/fluidd gui, overrides value set in AFC.cfg
         self.enable_runout              = config.getboolean("enable_tool_runout",       self.afc.enable_tool_runout)
+        # Millimetres to consume after a Creator 5 tool-start switch clears.
+        self.runout_distance            = config.getfloat("runout_distance", 0., minval=0.)
         self.enable_runout_in_bypass    = config.getboolean("enable_runout_in_bypass", self.afc.enable_runout_in_bypass)
         self.debounce_delay             = config.getfloat("debounce_delay",             self.afc.debounce_delay)
         self.deadband                   = config.getfloat("deadband", 2)                                                # Deadband for extruder heater, default is 2 degrees Celsius
@@ -331,7 +333,13 @@ class AFCExtruder:
             else:
                 self.fila_tool_start, self.debounce_button_start = add_filament_switch(f"{self.name}_tool_start", self.tool_start, self.printer,
                                                                                     self.enable_sensors_in_gui, self.handle_start_runout, self.enable_runout,
-                                                                                    self.debounce_delay )
+                                                                                    self.debounce_delay,
+                                                                                    self.runout_distance if self.creator5_tool_index is not None else 0.)
+                if self.creator5_tool_index is not None and self.runout_distance > 0:
+                    # The normal switch sensor follows the currently active
+                    # extruder. A tool change during the delay must not count
+                    # another tool's filament toward this tool's runout.
+                    self.fila_tool_start.get_extruder_pos = self._creator5_sensor_extruder_pos
                 buttons.register_buttons([self.tool_start], self.tool_start_callback)
         elif self.filament_sensor_name is not None:
             filament_motion_name = f"filament_motion_sensor {self.filament_sensor_name}"
@@ -603,6 +611,10 @@ class AFCExtruder:
                 msg = f"Toolhead runout detected by {sensor_name} sensor in bypass/manual mode."
                 self.afc.error.AFC_error(msg)
 
+    def _creator5_sensor_extruder_pos(self, eventtime):
+        print_time = self.printer.lookup_object("mcu").estimated_print_time(eventtime)
+        return self.toolhead_extruder.find_past_position(print_time)
+
     def handle_start_runout( self, eventtime):
         """
         Callback function for tool start runout, this is different than `tool_start_callback` function as this function
@@ -615,6 +627,7 @@ class AFCExtruder:
         :param eventtime: Event time from the button press
         """
         self._handle_toolhead_sensor_runout(self.fila_tool_start.runout_helper.filament_present, "tool_start")
+        self.fila_tool_start.runout_helper.reset_runout_distance_info()
         self.fila_tool_start.runout_helper.min_event_systime = self.reactor.monotonic() + self.fila_tool_start.runout_helper.event_delay
 
     def note_tool_start_callback(self, state, force=False):
@@ -641,6 +654,13 @@ class AFCExtruder:
         :param eventtime: Event time from the button press
         :param state: Boolean indicating sensor state (True = filament present, False = runout)
         """
+        if (state and getattr(self, "creator5_tool_index", None) is not None
+                and self.runout_distance > 0):
+            # A refill before the distance expires cancels the pending alert.
+            helper = self.fila_tool_start.runout_helper
+            if helper.runout_distance_timer is not None:
+                helper.reset_runout_distance_info()
+                helper.min_event_systime = self.reactor.monotonic() + helper.event_delay
         if self.tc_unit_name and self.is_standalone():
             if state != self.tool_start_state:
                 self.tc_lane._load_state = state

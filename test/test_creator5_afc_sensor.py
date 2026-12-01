@@ -42,6 +42,34 @@ def load_method(filename, class_name, method_name, symbols=None):
 
 
 class Creator5AfcSensorTest(unittest.TestCase):
+    def test_distance_uses_the_sensor_tools_extruder_across_tool_changes(self):
+        position = load_method('AFC_extruder.py', 'AFCExtruder',
+                               '_creator5_sensor_extruder_pos')
+        source = mock.Mock()
+        source.printer.lookup_object.return_value.estimated_print_time.return_value = 12.5
+        source.toolhead_extruder.find_past_position.return_value = 350.
+
+        self.assertEqual(position(source, 10.), 350.)
+        source.printer.lookup_object.assert_called_once_with('mcu')
+        source.toolhead_extruder.find_past_position.assert_called_once_with(12.5)
+        source.printer.lookup_object.return_value.get_extruder.assert_not_called()
+
+    def test_refill_cancels_pending_creator5_distance_alert(self):
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'tool_start_callback')
+        source = mock.Mock()
+        source.creator5_tool_index = 0
+        source.runout_distance = 350.
+        source.tc_unit_name = None
+        source.fila_tool_start.runout_helper.runout_distance_timer = object()
+        source.fila_tool_start.runout_helper.event_delay = 3.
+        source.reactor.monotonic.return_value = 10.
+
+        callback(source, 10., True)
+
+        source.fila_tool_start.runout_helper.reset_runout_distance_info.assert_called_once()
+        self.assertEqual(source.fila_tool_start.runout_helper.min_event_systime, 13.)
+
     def test_infinite_spool_changes_to_selected_loaded_head(self):
         runout = load_method('AFC_lane.py', 'AFCLane',
                              '_perform_creator5_infinite_runout')
