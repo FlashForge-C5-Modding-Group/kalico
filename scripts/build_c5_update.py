@@ -649,7 +649,7 @@ BOARD_PROFILES = {
             "FLASH_BOOT_ADDRESS": "0x08000000", "FLASH_SIZE": "0x100000",
             "RAM_START": "0x24000000", "RAM_SIZE": "0x80000",
             "STACK_SIZE": "4096", "CLOCK_FREQ": "600000000",
-            "CLOCK_REF_FREQ": "25000000", "SERIAL_BAUD": "230400",
+            "CLOCK_REF_FREQ": "25000000", "SERIAL_BAUD": "460800",
         },
         "forbidden_config": {
             "C5_EBOARD", "C5_HEATERBOARD", "C5_LEVELBOARD",
@@ -658,7 +658,7 @@ BOARD_PROFILES = {
         "required_constants": {
             "MCU": "gd32h737vgt6", "ADC_MAX": 4095,
             "CLOCK_FREQ": 600000000, "RECEIVE_WINDOW": 192,
-            "RESERVE_PINS_serial": "PA10,PA9", "SERIAL_BAUD": 230400,
+            "RESERVE_PINS_serial": "PA10,PA9", "SERIAL_BAUD": 460800,
             "STATS_SUMSQ_BASE": 256,
         },
         "required_enumerations": {
