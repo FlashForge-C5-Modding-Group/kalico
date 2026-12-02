@@ -12,10 +12,12 @@ from unittest import mock
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+MCLIB = types.ModuleType("klippy.extras.mclib")
+MCLIB.RIPPLE_FLAT_HZ = 10000.
 with mock.patch.dict(sys.modules, {
         "klippy": types.ModuleType("klippy"),
         "klippy.extras": types.ModuleType("klippy.extras"),
-        "klippy.extras.mclib": types.ModuleType("klippy.extras.mclib")}):
+        "klippy.extras.mclib": MCLIB}):
     spec = importlib.util.spec_from_file_location(
         "klippy.extras.mclib_ripple", ROOT / "klippy/extras/mclib_ripple.py")
     ripple = importlib.util.module_from_spec(spec)
@@ -132,6 +134,37 @@ class PoolTest(unittest.TestCase):
         self.assertFalse(ripple.keep_new([100., 104.], [60., 106.]))
         # Won both, but by too little
         self.assertFalse(ripple.keep_new([100., 104.], [98., 101.]))
+
+    def test_each_harmonic_keeps_what_wins_for_it(self):
+        old = {(1, 1): [200., 210.], (1, 0): [880., 900.],
+               (4, 1): [3500., 3600.], (4, 0): [3500., 3500.]}
+        new = {(1, 1): [150., 160.], (1, 0): [600., 650.],
+               (4, 1): [150., 160.], (4, 0): [150., 160.]}
+        off = {(1, 1): [400., 420.], (1, 0): [390., 400.],
+               (4, 1): [3600., 3700.], (4, 0): [3600., 3500.]}
+        # h1 reverse is worse than no correction, forward helps; h4's new
+        # table is far better; h8 wasn't measured and keeps what it had
+        self.assertEqual(
+            ripple.choose_tables([1, 4, 8], old, new, off, True),
+            {1: ('new', {0}), 4: ('new', set()), 8: ('old', set())})
+
+    def test_changed_delay_picks_old_or_new_for_all(self):
+        old = {(1, 1): [500., 500.], (4, 1): [7000., 7100.]}
+        new = {(1, 1): [700., 720.], (4, 1): [300., 320.]}
+        off = {(1, 1): [900., 950.], (4, 1): [7300., 7200.]}
+        # h1 alone would keep old, but old tables don't fit the new delay
+        self.assertEqual(ripple.choose_tables([1, 4], old, new, off, False),
+                         {1: ('new', set()), 4: ('new', set())})
+
+    def test_turning_off_one_direction_zeroes_only_it(self):
+        table = [(40., .003, -1.6, .004, -1.9), (60., .002, -2.3, .005, -1.8)]
+        self.assertEqual(ripple.without(table, {0}),
+                         [(40., .003, -1.6, 0., -1.9),
+                          (60., .002, -2.3, 0., -1.8)])
+        # Stock damping (no table) can't lose just one direction
+        self.assertEqual(ripple.without([], {0}), [])
+        self.assertEqual(ripple.without(table, {0, 1}),
+                         [(MCLIB.RIPPLE_FLAT_HZ, 0., 0., 0., 0.)])
 
 
 if __name__ == "__main__":

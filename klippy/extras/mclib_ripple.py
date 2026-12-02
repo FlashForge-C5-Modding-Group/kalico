@@ -102,6 +102,45 @@ def keep_new(old, new, min_gain=KEEP_GAIN):
             and sum(new) <= (1. - min_gain) * sum(old))
 
 
+def choose_tables(ks, old, new, off, same_delay):
+    """Per harmonic ('old' or 'new', directions to turn off), from readings
+    {(k, direction): [first, second]} taken old, new, off, off, new, old
+    (missing = not measured). Harmonics are measured at their own
+    frequencies in the same captures, so each is judged alone and a harmful
+    one can't ride along with the rest; a direction whose correction leaves
+    more than none is turned off. Old tables only fit their own delay: when
+    the delay changed, old or new is chosen for the whole set first."""
+    def total(r, keys):
+        return [sum(r[key][i] for key in keys) for i in (0, 1)]
+    pick = None
+    both = [key for key in new if key in old]
+    if not same_delay and both:
+        pick = 'new' if keep_new(total(old, both), total(new, both)) else 'old'
+    out = {}
+    for k in ks:
+        keys = [(k, d) for d in (0, 1) if (k, d) in old and (k, d) in new]
+        base = pick or ('new' if keys and keep_new(total(old, keys),
+                                                   total(new, keys))
+                        else 'old')
+        kept = new if base == 'new' else old
+        offs = {d for d in (0, 1) if (k, d) in kept and (k, d) in off
+                and keep_new(kept[(k, d)], off[(k, d)])}
+        out[k] = (base, offs)
+    return out
+
+
+def without(table, offs):
+    """table with the directions in offs corrected by nothing. A missing
+    table means stock damping, which can't be turned off one direction at a
+    time, so it stays unless both go."""
+    if len(offs) == 2:
+        return [(mclib_mod.RIPPLE_FLAT_HZ, 0., 0., 0., 0.)]
+    if not offs or not table:
+        return table
+    return [(p[0], 0. if 1 in offs else p[1], p[2],
+             0. if 0 in offs else p[3], p[4]) for p in table]
+
+
 def phase_amplitude(times, values, phase):
     """Complex amplitude per axis of values (samples x axes) along a known
     phase, with a Hann window weighted by the time each sample covers."""
@@ -520,8 +559,11 @@ class MCLibRipple:
         return float(shifts[i]), start, spreads[i]
 
     def _harmonic_vibration(self, name, mclib, ks, speeds, tables, delay):
-        """{k: vibration (mm) summed over speeds and directions} with tables
-        ({k: points}, missing = none) and delay in place."""
+        """{(k, direction): vibration (mm) summed over speeds} with tables
+        ({k: points}, missing = none) and delay in place, counting each
+        harmonic only where calibration measures it (20 Hz to MAX_HZ): below
+        that the accelerometer's noise swamps it."""
+        cpm = self._cycles_per_mm(mclib)
         mclib.set_vfa_delay(delay)
         for k in ks:
             mclib.set_ripple_table(k, tables.get(k, []))
@@ -530,12 +572,10 @@ class MCLibRipple:
             m = self._measure(name, mclib, v, ks, self.passes)
             for d in m:
                 for k in m[d]:
-                    out[k] = out.get(k, 0.) + float(np.linalg.norm(m[d][k][0]))
+                    if 20. <= k * cpm * v <= MAX_HZ:
+                        out[(k, d)] = out.get((k, d), 0.) + float(
+                            np.linalg.norm(m[d][k][0]))
         return out
-
-    def _vibration(self, name, mclib, ks, speeds, tables, delay):
-        return sum(self._harmonic_vibration(name, mclib, ks, speeds, tables,
-                                            delay).values())
 
     @staticmethod
     def _table(cpm, points):
@@ -636,9 +676,11 @@ class MCLibRipple:
                    for t in (tables, per_speed, per_speed, tables)]
             back = []
             for k in pooled:
-                vals = [s.get(k) for s in seq]
-                if None in vals:
+                vals = [[mm for (kk, _), mm in s.items() if kk == k]
+                        for s in seq]
+                if not all(vals):
                     continue
+                vals = [sum(v) for v in vals]
                 one, each = vals[0] + vals[3], vals[1] + vals[2]
                 if one > (1. + CHECK_MARGIN) * each:
                     if k in per_speed:
@@ -709,31 +751,56 @@ class MCLibRipple:
                                                       speeds, rounds, fit)
                 if not tables:
                     return False
-                # Delay and tables go together, so the whole new set is
-                # measured against the whole set it replaces: old, new, new,
-                # old, so a drift during the run weighs on both alike
-                olds, news = [], []
-                for which in ('old', 'new', 'new', 'old'):
-                    if which == 'new':
-                        news.append(self._vibration(name, mclib, ks, used,
-                                                    tables, delay))
-                    else:
-                        olds.append(self._vibration(name, mclib, ks, used,
-                                                    previous, previous_delay))
-                better = keep_new(olds, news)
+                # Old, new and no correction, measured old, new, off, off,
+                # new, old so a drift during the run weighs on all alike;
+                # each harmonic then keeps whichever wins consistently
+                off_tables = {k: without([], {0, 1}) for k in ks}
+                sets = {'old': (previous, previous_delay),
+                        'new': (tables, delay), 'off': (off_tables, delay)}
+                seen = {'old': {}, 'new': {}, 'off': {}}
+                for which in ('old', 'new', 'off', 'off', 'new', 'old'):
+                    t, dl = sets[which]
+                    for key, mm in self._harmonic_vibration(
+                            name, mclib, ks, used, t, dl).items():
+                        seen[which].setdefault(key, []).append(mm)
+                for which in seen:
+                    seen[which] = {key: v for key, v in seen[which].items()
+                                   if len(v) == 2}
+                same_delay = abs(delay - previous_delay) < .5e-6
+                choice = choose_tables(ks, seen['old'], seen['new'],
+                                       seen['off'], same_delay)
+                final = {k: without((tables if choice[k][0] == 'new'
+                                     else previous).get(k, []), choice[k][1])
+                         for k in ks}
+                if not same_delay and all(c[0] == 'old'
+                                          for c in choice.values()):
+                    delay = previous_delay
+
+                def mean(w, k, d):
+                    v = seen[w].get((k, d))
+                    return "%.0f" % (sum(v) / 2. * 1e6) if v else "-"
+                parts = []
+                for k in ks:
+                    base, offs = choice[k]
+                    label = base + "".join(
+                        ", %s off" % ("fwd" if d else "rev")
+                        for d in (1, 0) if d in offs)
+                    parts.append("h%d %s (fwd/rev new %s/%s, previous %s/%s,"
+                                 " off %s/%s)" % ((k, label) + tuple(
+                                     mean(w, k, d) for w in ('new', 'old',
+                                                             'off')
+                                     for d in (1, 0))))
                 gcmd.respond_info(
-                    "%s harmonics %s over %s mm/s: new %.1f nm, previous "
-                    "%.1f nm (each the mean of 2, measured alternately); %s"
-                    % (name, ",".join(map(str, ks)),
-                       ", ".join("%g" % v for v in used),
-                       sum(news) / 2. * 1e6, sum(olds) / 2. * 1e6,
-                       "keeping the new correction" if better
-                       else "keeping the previous correction"))
-                if not better:
+                    "%s over %s mm/s, each the mean of 2 measured "
+                    "alternately (nm): %s" % (
+                        name, ", ".join("%g" % v for v in used),
+                        "; ".join(parts)))
+                if delay == previous_delay and all(
+                        final[k] == previous.get(k, []) for k in ks):
                     return False
                 mclib.set_vfa_delay(delay)
                 for k in ks:
-                    mclib.set_ripple_table(k, tables.get(k, []))
+                    mclib.set_ripple_table(k, final[k])
                 return True
             finally:
                 self.passes = saved_passes
