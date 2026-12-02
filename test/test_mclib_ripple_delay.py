@@ -107,5 +107,32 @@ class SamplesOkTest(unittest.TestCase):
         self.assertFalse(ripple.samples_ok(self.T[400:1440], .1, .9))
 
 
+class PoolTest(unittest.TestCase):
+    def test_agreeing_speeds_pool_weighted_by_certainty(self):
+        c = .02 * cmath.exp(.5j)
+        # The sure point (small sigma) pulls the mean; all agree within 3 sigma
+        mean, agree = ripple.pool_corrections(
+            [(c * 1.02, .001), (c * 0.9, .004), (c, .0005)])
+        self.assertTrue(agree)
+        self.assertAlmostEqual(abs(mean - c), 0., delta=.0005)
+
+    def test_a_speed_that_really_differs_is_not_pooled(self):
+        c = .02 * cmath.exp(.5j)
+        _, agree = ripple.pool_corrections(
+            [(c, .0005), (c, .0005), (c * cmath.exp(1.j), .0005)])
+        self.assertFalse(agree)
+
+    def test_check_speed_sits_in_the_widest_gap(self):
+        self.assertEqual(ripple.check_speed([13.3, 27.1, 55.3, 97.8]), 38.7)
+        self.assertIsNone(ripple.check_speed([30.]))
+
+    def test_new_set_must_win_both_pairs(self):
+        self.assertTrue(ripple.keep_new([100., 104.], [80., 85.]))
+        # Better on average, but one pair lost: a lucky reading doesn't decide
+        self.assertFalse(ripple.keep_new([100., 104.], [60., 106.]))
+        # Won both, but by too little
+        self.assertFalse(ripple.keep_new([100., 104.], [98., 101.]))
+
+
 if __name__ == "__main__":
     unittest.main()
