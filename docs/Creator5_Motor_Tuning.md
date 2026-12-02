@@ -70,7 +70,7 @@ Commands:
 | --- | --- |
 | `MCLIB_RIPPLE_MEASURE STEPPER=stepper_x SPEED=80 [PASSES=3]` | Every harmonic at one motor speed, with its noise level. |
 | `MCLIB_RIPPLE_SWEEP STEPPER=stepper_x [SPEED_MIN=10 SPEED_MAX=150 SPEED_STEP=10] [HARMONICS=1,2,3,4] [PASSES=1] [NAME=before]` | Every harmonic over a range of speeds; prints each harmonic's peak above 3x noise and writes all of it to `/tmp/mclib_ripple_<stepper>_<time>.csv` (`<NAME>` instead of the time when given). The default range is `sweep` in `[mclib_ripple]`. |
-| `MCLIB_RIPPLE_CALIBRATE STEPPER=stepper_x [HARMONICS=1,2,4,6,8] [SPEEDS=8,15,30,60,120]` | Calibrate the VFA correction (below). |
+| `MCLIB_RIPPLE_CALIBRATE STEPPER=stepper_x [HARMONICS=1,2,4,6,8] [SPEEDS=AUTO]` | Calibrate the VFA correction (below). `SPEEDS=8,15,30` calibrates at fixed speeds instead of the ones the quick sweep picks. |
 | `MCLIB_SET_RIPPLE STEPPER=stepper_x` | Show the delay and tables; `HARMONIC= DIR= AMP= PHASE=` sets one value at every speed, `CLEAR=1` hands the tables back to the stock damping, `SAVE=1` stores them for `SAVE_CONFIG`. |
 
 ## VFA correction
@@ -94,7 +94,17 @@ has only old tables, `[mclib]` adds a Klipper warning (listed in Fluidd and Main
 
 ## Calibrating
 
-`MCLIB_RIPPLE_CALIBRATE` calibrates every harmonic at once at each speed. Each harmonic vibrates at its own
+`MCLIB_RIPPLE_CALIBRATE` first finds the speeds to calibrate at. A quick sweep sets the harmonics being calibrated
+to no correction and measures 12 speeds spread evenly on a log scale over `sweep` (10 to 150 mm/s), one pass each,
+each move only as long as the lowest harmonic needs (0.5 s cruise at 10 mm/s down to 0.15 s from about 55 mm/s). A
+speed scores the vibration of every harmonic at least 3x its noise level in both directions (the weaker direction
+counting), and up to `points` (default 4) of the highest-scoring speeds are picked, kept apart so neighbouring
+sweep speeds on one peak don't both count. With fewer than two speeds above noise it calibrates at `speeds`
+(8, 15, 30, 60, 120) instead. On a Creator 5 Pro's Y motor the sweep took 31 s and picked 12.8, 26.8, 56 and
+91.7 mm/s; at 12.8 mm/s h4 (63 Hz, in the frame resonance) read 10200 nm uncorrected, a peak the fixed speeds 8 and
+15 step over. The whole run took 148 s against 158 s at the five fixed speeds.
+
+Then it calibrates every harmonic at once at each speed. Each harmonic vibrates at its own
 frequency, so one measurement sees all of them: the vibration with the corrections as they are, then two
 small probes (real and imaginary) on all harmonics together give each one's response, and the correction that
 cancels it follows directly. A probe that doesn't move a harmonic to at least twice its noise level means it
@@ -110,7 +120,7 @@ is kept only if it leaves at least 10% less vibration. Otherwise the previous se
 command says so with a `!!` line without stopping a macro it runs in. `SAVE=1` (default) stores `vfa_delay` and
 the tables for `SAVE_CONFIG`.
 
-On a Creator 5 Pro, the default run (harmonics 1, 2, 4, 6, 8 at 8 to 120 mm/s) took about 150 s a motor and kept
+With the fixed speeds, on a Creator 5 Pro, the default run (harmonics 1, 2, 4, 6, 8 at 8 to 120 mm/s) took about 150 s a motor and kept
 the 75 us delay: the corrections already agreed across speeds within 4-5%, so the lead alone made them
 speed-independent. Against the previous tables (which faded out past their points) plus stock damping, harmonics
 2-8 summed over 15, 30, 60, 120 and 150 mm/s and both directions went from 5103 to 2344 nm on X and 3575 to

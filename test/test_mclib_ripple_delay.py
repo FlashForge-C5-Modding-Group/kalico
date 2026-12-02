@@ -1,4 +1,5 @@
-# VFA calibration: the current loop delay fit.
+# VFA calibration: the current loop delay fit and the speeds picked from the
+# quick sweep.
 import cmath
 import importlib.util
 import math
@@ -61,6 +62,35 @@ class DelayFitTest(unittest.TestCase):
     def test_needs_two_speeds(self):
         rows = [r for r in self.rows(40e-6) if abs(r[2]) < 2. * math.pi * 20.]
         self.assertEqual(self.cal._fit_delay(rows, 75e-6), (0., None, None))
+
+
+class PickSpeedsTest(unittest.TestCase):
+    SPEEDS = [round(10. * 15. ** (i / 11.), 1) for i in range(12)]
+
+    def rows(self, disp, noise=1e-6, one_way=()):
+        """Sweep rows: disp[speed] for h2 and h4 both ways, 1e-6 noise;
+        speeds in one_way only show forward."""
+        out = []
+        for v in self.SPEEDS:
+            for k in (2, 4):
+                for d in (1, 0):
+                    shown = disp.get(v, 0.) if d or v not in one_way else 0.
+                    out.append((v, d, k, shown, noise))
+        return out
+
+    def test_picks_the_worst_speeds_spread_out(self):
+        s = self.SPEEDS
+        # A wide peak over s[3]-s[4], smaller ones at s[8] and s[10]; s[6]
+        # strong but forward only; the rest under 3x noise
+        disp = {s[3]: 9e-6, s[4]: 8e-6, s[8]: 6e-6, s[10]: 5e-6, s[6]: 20e-6,
+                s[0]: 2e-6}
+        got = ripple.pick_speeds(self.rows(disp, one_way=(s[6],)), 4)
+        # s[4] is the next worst but sits next to s[3]
+        self.assertEqual(got, [s[3], s[8], s[10]])
+
+    def test_nothing_above_noise(self):
+        self.assertEqual(ripple.pick_speeds(
+            self.rows({v: 2e-6 for v in self.SPEEDS}), 4), [])
 
 
 if __name__ == "__main__":

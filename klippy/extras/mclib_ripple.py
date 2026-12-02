@@ -31,6 +31,9 @@ MIN_PROBE_SNR = 2.
 # Sweep: a harmonic shows where it is this many times its noise level
 MIN_SNR = 3.
 MAX_POINTS = 6
+# Quick sweep before calibrating: this many speeds, evenly spread on a log
+# scale over `sweep`, one pass each
+SWEEP_POINTS = 12
 HARMONIC_COUNT = 8
 # Delay fit: candidate current loop delays (s), and how much a fit must
 # tighten the corrections across speeds to replace the current delay
@@ -67,6 +70,32 @@ def _step(c, vib, gain):
     return complex(_clamp(c - np.vdot(gain, vib) / np.vdot(gain, gain)))
 
 
+def pick_speeds(rows, count):
+    """Up to count speeds where the harmonics vibrate most, from sweep rows
+    (speed, direction, harmonic, disp, noise): a speed scores the sum over
+    its harmonics clearly above noise in both directions, the weaker
+    direction counting. Picks are kept apart on a log scale so they spread
+    over the peaks instead of all landing on one."""
+    seen = {}
+    for speed, d, k, disp, noise in rows:
+        if disp >= MIN_SNR * noise:
+            seen.setdefault(speed, {}).setdefault(k, {})[d] = disp
+    score = {s: sum(min(by_d.values()) for by_d in by_k.values()
+                    if len(by_d) == 2) for s, by_k in seen.items()}
+    score = {s: v for s, v in score.items() if v > 0.}
+    if not score:
+        return []
+    speeds = sorted({r[0] for r in rows})
+    gap = math.log(speeds[-1] / speeds[0]) / (2. * count)
+    picked = []
+    for s in sorted(score, key=lambda s: (-score[s], s)):
+        if len(picked) == count:
+            break
+        if all(abs(math.log(s / p)) >= gap for p in picked):
+            picked.append(s)
+    return sorted(picked)
+
+
 class MCLibRipple:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -74,8 +103,10 @@ class MCLibRipple:
         self.accel_chip = config.get('accel_chip', 'lis2dw')
         self.center = config.getfloatlist('center', (130., 130.), count=2)
         self.accel = config.getfloat('accel', 5000., above=0.)
-        # Motor speeds (mm/s of motor travel) each harmonic is calibrated
-        # at; the correction is interpolated between them
+        # Speeds calibrated at: up to `points` from a quick sweep, where the
+        # harmonics vibrate most. `speeds` (mm/s of motor travel) is the
+        # fallback when nothing shows clearly above noise
+        self.points = config.getint('points', 4, minval=2, maxval=MAX_POINTS)
         self.speeds = config.getfloatlist('speeds', (8., 15., 30., 60., 120.))
         self.probe = config.getfloat('probe', 0.015, above=0., maxval=MAX_AMP)
         self.cruise_time = config.getfloat('cruise_time', .5, above=.1)
@@ -155,15 +186,18 @@ class MCLibRipple:
         self.gcode.run_script_from_command(
             "G1 X%.3f Y%.3f F%.1f" % (x, y, speed * 60.))
 
-    def _capture(self, name, mclib, motor_speed):
+    def _capture(self, name, mclib, motor_speed, cruise=None):
         """One move out and back at motor_speed (mm/s of motor travel), from
-        the same start every time. Returns (times, accel samples x 3,
+        the same start every time, cruising for cruise s (default
+        cruise_time). Returns (times, accel samples x 3,
         {direction: (begin, end)}), direction 1 forward."""
         toolhead = self.printer.lookup_object('toolhead')
         chip = self.printer.lookup_object(self.accel_chip)
         px, py = MOTOR_PATH[name]
         ramp = motor_speed / self.accel
-        motor_dist = motor_speed * (self.cruise_time + 2. * ramp) + 1.
+        if cruise is None:
+            cruise = self.cruise_time
+        motor_dist = motor_speed * (cruise + 2. * ramp) + 1.
         half = motor_dist / 4.  # each axis moves half the motor distance
         cx, cy = self.center
         start = (cx - px * half, cy - py * half)
@@ -193,7 +227,8 @@ class MCLibRipple:
         return data[:, 0], data[:, 1:4], {
             1: positive if fwd else negative, 0: negative if fwd else positive}
 
-    def _measure(self, name, mclib, motor_speed, harmonics, passes):
+    def _measure(self, name, mclib, motor_speed, harmonics, passes,
+                 cruise=None):
         """Displacement (mm, complex per axis, in phase with the motor's
         electrical angle) of each harmonic, averaged over passes, and its
         noise level from the half orders either side, which no harmonic
@@ -202,7 +237,8 @@ class MCLibRipple:
         base = self._cycles_per_mm(mclib) * motor_speed
         sums = {}
         for _ in range(passes):
-            times, values, windows = self._capture(name, mclib, motor_speed)
+            times, values, windows = self._capture(name, mclib, motor_speed,
+                                                   cruise)
             for d, (begin, end) in windows.items():
                 sl = window_slice(times, begin, end)
                 t, v = times[sl], values[sl]
@@ -231,15 +267,32 @@ class MCLibRipple:
                 out.setdefault(d, {})[k] = (main * scale, noise)
         return out
 
-    def _sweep(self, name, mclib, speeds, harmonics, passes):
-        """Rows (speed, direction, harmonic, disp mm, noise mm)."""
+    def _sweep(self, name, mclib, speeds, harmonics, passes, cruise=None):
+        """Rows (speed, direction, harmonic, disp mm, noise mm); cruise(v)
+        gives the cruise time at speed v (default cruise_time)."""
         rows = []
         for v in speeds:
-            m = self._measure(name, mclib, v, harmonics, passes)
+            m = self._measure(name, mclib, v, harmonics, passes,
+                              cruise(v) if cruise else None)
             for d in (1, 0):
                 for k, (vec, noise) in sorted(m.get(d, {}).items()):
                     rows.append((v, d, k, float(np.linalg.norm(vec)), noise))
         return rows
+
+    def _quick_sweep(self, name, mclib, ks):
+        """Sweep rows for picking calibration speeds: SWEEP_POINTS speeds
+        over `sweep`, one pass each, with ks set to no correction (as each
+        calibration starts) so the sweep shows the motor's own ripple."""
+        lo, hi, _ = self.sweep
+        speeds = [round(lo * (hi / lo) ** (i / (SWEEP_POINTS - 1.)), 1)
+                  for i in range(SWEEP_POINTS)]
+        base = self._cycles_per_mm(mclib)
+        for k in ks:
+            self._set(mclib, k, {0: 0j, 1: 0j})
+        # Moves only as long as the noise orders half a cycle either side of
+        # each harmonic need: a few electrical cycles, plus the window margins
+        return self._sweep(name, mclib, speeds, ks, 1, lambda v: min(
+            self.cruise_time, max(.15, 6. / (base * v) + .06)))
 
     @staticmethod
     def _plan(speed_min, speed_max, step):
@@ -454,23 +507,27 @@ class MCLibRipple:
         return tables, delay + shift, used
 
     cmd_CALIBRATE_help = ("Calibrate the VFA correction for an X/Y motor "
-                          "with the accelerometer: every harmonic at once at "
-                          "each speed, then the current loop delay (STEPPER, "
-                          "HARMONICS, SPEEDS, ROUNDS, PASSES, SAVE)")
+                          "with the accelerometer: a quick sweep finds the "
+                          "speeds that vibrate most, then every harmonic at "
+                          "once at each, then the current loop delay "
+                          "(STEPPER, HARMONICS, SPEEDS, ROUNDS, PASSES, SAVE)")
     def cmd_CALIBRATE(self, gcmd):
         name, mclib = self._motor(gcmd)
         ks = self._harmonics(gcmd, '1,2,4,6,8')
         rounds = gcmd.get_int('ROUNDS', 2, minval=1, maxval=5)
         passes = gcmd.get_int('PASSES', self.passes, minval=1, maxval=10)
-        raw = gcmd.get('SPEEDS', ",".join("%g" % v for v in self.speeds))
-        try:
-            speeds = sorted(float(v) for v in raw.split(",") if v.strip())
-        except ValueError:
-            speeds = []
-        if not speeds or len(speeds) > MAX_POINTS or any(
-                v < MIN_MOTOR_SPEED or v > MAX_MOTOR_SPEED for v in speeds):
-            raise gcmd.error("SPEEDS: at most %d, each %g to %g mm/s"
-                             % (MAX_POINTS, MIN_MOTOR_SPEED, MAX_MOTOR_SPEED))
+        raw = gcmd.get('SPEEDS', 'AUTO')
+        fixed = None
+        if raw.strip().upper() != 'AUTO':
+            try:
+                fixed = sorted(float(v) for v in raw.split(",") if v.strip())
+            except ValueError:
+                fixed = []
+            if not fixed or len(fixed) > MAX_POINTS or any(
+                    v < MIN_MOTOR_SPEED or v > MAX_MOTOR_SPEED for v in fixed):
+                raise gcmd.error("SPEEDS: AUTO, or at most %d, each %g to %g"
+                                 " mm/s" % (MAX_POINTS, MIN_MOTOR_SPEED,
+                                            MAX_MOTOR_SPEED))
         self._check_homed(gcmd)
         previous = mclib.get_ripple()
         previous_delay = mclib.get_vfa_delay()
@@ -483,6 +540,20 @@ class MCLibRipple:
         def run():
             saved_passes, self.passes = self.passes, passes
             try:
+                speeds = fixed
+                if speeds is None:
+                    speeds = pick_speeds(self._quick_sweep(name, mclib, ks),
+                                         self.points)
+                    if len(speeds) < 2:
+                        speeds = sorted(self.speeds)
+                        gcmd.respond_info(
+                            "%s: nothing clearly above noise in the quick "
+                            "sweep; calibrating at %s mm/s" % (
+                                name, ", ".join("%g" % v for v in speeds)))
+                    else:
+                        gcmd.respond_info(
+                            "%s vibrates most at %s mm/s motor" % (
+                                name, ", ".join("%g" % v for v in speeds)))
                 tables, delay, used = self._calibrate(gcmd, name, mclib, ks,
                                                       speeds, rounds)
                 if not tables:
