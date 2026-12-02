@@ -58,6 +58,9 @@ class PowerLossRecovery:
         # slicer, or POWER_LOSS_RECOVERY_ARM from the print start macro).
         self._armed = False
         self._arm_next_print = False  # a resumed print is past its first layer
+        # The last snapshot written, kept to update its Z while paused or in
+        # a toolchange
+        self._last_snapshot = None
         # State files are written (with fsync) by a background thread: an
         # fsync on the printer's eMMC can block for hundreds of ms, and on the
         # reactor thread that starves step generation ("Stepper too far in
@@ -156,6 +159,7 @@ class PowerLossRecovery:
                 self._armed = self._arm_next_print
                 self._arm_next_print = False
                 if not self._armed:
+                    self._last_snapshot = None
                     self._write_state({'in_progress': False})
             if self.pending is not None:
                 # A new print replaces the interrupted one (its snapshots
@@ -167,7 +171,15 @@ class PowerLossRecovery:
                 if layer is not None and layer >= 1:
                     self._armed = True
             if self._armed:
-                self._snapshot(eventtime, status)
+                if self._toolchange_active(eventtime):
+                    # The head is at a dock or on its way to or from one: keep
+                    # the print's last snapshot (#28), only follow the bed
+                    self._track_bed_z(eventtime)
+                else:
+                    self._snapshot(eventtime, status)
+        elif state == 'paused':
+            if self._armed:
+                self._track_bed_z(eventtime)
         elif self._last_state in ('printing', 'paused') and state in (
                 'complete', 'cancelled', 'error', 'standby'):
             # A clean end to the previous print (even an error/cancel is a
@@ -176,6 +188,7 @@ class PowerLossRecovery:
             self._write_state({'in_progress': False})
             self.pending = None
             self._armed = False
+            self._last_snapshot = None
         self._last_state = state
         return eventtime + self.save_interval
 
@@ -190,6 +203,34 @@ class PowerLossRecovery:
             self._arm_next_print = True
         # first snapshot right away rather than up to save_interval later
         self.reactor.update_timer(self._timer, self.reactor.NOW)
+
+    def _toolchange_active(self, eventtime):
+        toolchanger = self.printer.lookup_object(self.toolchanger_name, None)
+        if toolchanger is not None and toolchanger.get_status(eventtime).get('busy'):
+            return True
+        afc = self.printer.lookup_object('AFC', None)
+        # position_saved: AFC still has to drive back to its return point
+        return afc is not None and bool(getattr(afc, 'in_toolchange', False)
+                                        or getattr(afc, 'position_saved', False))
+
+    def _track_bed_z(self, eventtime):
+        # The bed can move after the last snapshot: PAUSE lowers it, and so
+        # can a toolchange. Keep the saved Z where the bed is (#29), separate
+        # from the point the print returns to. Only once the toolhead has
+        # stopped: a saved Z the bed hasn't reached yet would bring the bed
+        # up into the nozzle on the next recovery.
+        last = self._last_snapshot
+        if last is None:
+            return
+        toolhead = self.printer.lookup_object('toolhead')
+        print_time, est_print_time, lookahead_empty = toolhead.check_busy(eventtime)
+        if not lookahead_empty or est_print_time < print_time:
+            return
+        z = toolhead.get_position()[2]
+        if last.get('toolhead_z') is not None and abs(z - last['toolhead_z']) < .001:
+            return
+        self._last_snapshot = dict(last, toolhead_z=z)
+        self._write_state(self._last_snapshot)
 
     def _snapshot(self, eventtime, print_stats_status):
         virtual_sdcard = self.printer.lookup_object('virtual_sdcard', None)
@@ -253,6 +294,7 @@ class PowerLossRecovery:
             'macro_variables': self._macro_variables(),
             'timestamp': time.time(),
         }
+        self._last_snapshot = state
         self._write_state(state)
 
     # -- resume ---------------------------------------------------------
@@ -296,6 +338,9 @@ class PowerLossRecovery:
         self.gcode.run_script_from_command(
             'G1 Z%.3f F600' % self.min_z_clearance)
         self.gcode.run_script_from_command('G90')
+        # Record the lift once the bed has made it, so a recovery cut short
+        # from here on starts from where the bed is, not 5 mm off (#29)
+        state = self._note_recovery_z(state)
         # The MCUs have only just booted; homing straight away left Y
         # slightly off. Let everything settle after the lift first.
         if self.home_delay > 0.:
@@ -333,8 +378,7 @@ class PowerLossRecovery:
                for i in range(3)]
         self.gcode.run_script_from_command('G90')
         self.gcode.run_script_from_command('G1 Z%.3f F600' % (safe_z - off[2]))
-        self.gcode.run_script_from_command(
-            'G1 X%.3f Y%.3f F6000' % (x - off[0], y - off[1]))
+        self._travel_to(x - off[0], y - off[1])
         self.gcode.run_script_from_command('G1 Z%.3f F600' % (z - off[2]))
         # The file's E values are in G-code coordinates (after its own G92).
         gcode_e = state.get('gcode_position', [None] * 4)[3]
@@ -361,6 +405,36 @@ class PowerLossRecovery:
         self.gcode.run_script_from_command('M24')
         self._write_state({'in_progress': False})
         self.pending = None
+
+    def _note_recovery_z(self, state):
+        toolhead = self.printer.lookup_object('toolhead')
+        toolhead.wait_moves()
+        state = dict(state, toolhead_z=toolhead.get_position()[2])
+        self.pending = state
+        self._write_state(state)
+        return state
+
+    def _travel_to(self, x, y):
+        # G-code X/Y. Beside the docks (past prep_approach_x) the way back is
+        # RESUME's: out of the purge bucket, inboard to prep_approach_x, and a
+        # point past it along that lane, Y first, so the head never cuts
+        # across a parked tool (#28).
+        toolchanger = self.printer.lookup_object(self.toolchanger_name, None)
+        if toolchanger is None:
+            self.gcode.run_script_from_command('G1 X%.3f Y%.3f F6000' % (x, y))
+            return
+        now = self.reactor.monotonic()
+        lane = toolchanger.get_status(now)['prep_approach_x']
+        cur_x = self.printer.lookup_object('gcode_move').get_status(now)[
+            'gcode_position'][0]
+        if cur_x > lane + .001:
+            self.gcode.run_script_from_command('C5_LEAVE_PURGE_BUCKET')
+            self.gcode.run_script_from_command('G1 X%.3f F6000' % lane)
+        if x > lane + .001:
+            self.gcode.run_script_from_command('G1 Y%.3f F6000' % y)
+            self.gcode.run_script_from_command('G1 X%.3f F6000' % x)
+        else:
+            self.gcode.run_script_from_command('G1 X%.3f Y%.3f F6000' % (x, y))
 
     def _macro_variables(self):
         saved = {}
