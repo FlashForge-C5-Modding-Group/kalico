@@ -1210,6 +1210,27 @@ class AFCLane:
         """
         tool = self.extruder_obj.creator5_tool_index
         to = None
+        if self.runout_lane is None:
+            material = (self.material or '').strip().casefold()
+            color = (self.color or '').strip().lower()
+            # Unknown or multicolor metadata cannot establish a safe match.
+            if (material and material not in ('unknown', 'none')
+                    and len(color) == 7 and color.startswith('#')
+                    and all(c in '0123456789abcdef' for c in color[1:])
+                    and not self.multi_color):
+                candidates = []
+                for lane in self.afc.lanes.values():
+                    if lane is self or lane.multi_color:
+                        continue
+                    index = lane.extruder_obj.creator5_tool_index
+                    if (index is not None and lane.extruder_obj.tool_start_state
+                            and (lane.material or '').strip().casefold() == material
+                            and (lane.color or '').strip().lower() == color):
+                        candidates.append((index, lane))
+                if candidates:
+                    to, replacement = min(candidates, key=lambda item: item[0])
+                    self.logger.info('Infinite Spool: matched %s for %s by material and color'
+                                     % (replacement.name, self.name))
         if self.runout_lane is not None:
             replacement = self.afc.lanes.get(self.runout_lane)
             index = (replacement.extruder_obj.creator5_tool_index

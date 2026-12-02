@@ -92,6 +92,9 @@ class Creator5AfcSensorTest(unittest.TestCase):
                              '_perform_creator5_infinite_runout')
         source = mock.Mock(name='source')
         source.name = 'extruder'
+        source.material = None
+        source.color = ''
+        source.multi_color = []
         source.runout_lane = 'extruder2'
         source.extruder_obj.toolhead_extruder.get_heater.return_value.target_temp = 220
         source.extruder_obj.toolhead_extruder.get_heater.return_value.min_extrude_temp = 170
@@ -123,9 +126,15 @@ class Creator5AfcSensorTest(unittest.TestCase):
                              {'AFCLaneState': AFCLaneState})
         source = mock.Mock(name='source', runout_lane=runout_lane)
         source.name = 'extruder'
+        source.material = None
+        source.color = ''
+        source.multi_color = []
         source.extruder_obj.creator5_tool_index = 0
         backup = mock.Mock(name='backup')
         backup.name = 'extruder2'
+        backup.material = 'PLA'
+        backup.color = '#aabbcc'
+        backup.multi_color = []
         backup.extruder_obj.creator5_tool_index = 2
         backup.extruder_obj.tool_start_state = backup_loaded
         source.afc.lanes = {'extruder2': backup}
@@ -151,6 +160,24 @@ class Creator5AfcSensorTest(unittest.TestCase):
         runout(source)
         source.gcode.run_script.assert_called_once_with(
             'PAUSE\nC5_FILAMENT_RUNOUT TOOL=0')
+
+    def test_runout_selects_matching_loaded_tool(self):
+        runout, source, _ = self._runout_lane()
+        source.material, source.color = 'pla', '#AABBCC'
+        runout(source)
+        source.gcode.run_script.assert_called_once_with(
+            'C5_FILAMENT_RUNOUT TOOL=0 TO=2')
+
+    def test_manual_empty_backup_takes_priority_over_matching_tool(self):
+        runout, source, _ = self._runout_lane('extruder2', backup_loaded=False)
+        source.material, source.color = 'PLA', '#aabbcc'
+        other = mock.Mock()
+        other.name, other.material, other.color, other.multi_color = 'extruder3', 'PLA', '#aabbcc', []
+        other.extruder_obj.creator5_tool_index = 3
+        other.extruder_obj.tool_start_state = True
+        source.afc.lanes['extruder3'] = other
+        runout(source)
+        source.gcode.run_script.assert_called_once_with('PAUSE\nC5_FILAMENT_RUNOUT TOOL=0')
 
     def test_runout_with_empty_backup_asks(self):
         runout, source, calls = self._runout_lane('extruder2', backup_loaded=False)
