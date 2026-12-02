@@ -33,7 +33,7 @@ MIN_SNR = 3.
 MAX_POINTS = 6
 # Quick sweep before calibrating: this many speeds, evenly spread on a log
 # scale over `sweep`, one pass each
-SWEEP_POINTS = 12
+SWEEP_POINTS = 20
 HARMONIC_COUNT = 8
 # Delay fit: candidate current loop delays (s), and how much a fit must
 # tighten the corrections across speeds to replace the current delay
@@ -204,7 +204,9 @@ class MCLibRipple:
         end = (cx + px * half, cy + py * half)
         speed = motor_speed / math.sqrt(2.)
         self._move(start[0], start[1], 100.)
-        self.gcode.run_script_from_command("M400")
+        # No M400 here: recording from now on also covers the move to the
+        # start, and the windows come from the move times, so the measured
+        # moves follow without the queue restarting (about 0.25 s a capture)
         client = chip.start_internal_client()
         toolhead.dwell(.1)
         t0 = toolhead.get_last_move_time()

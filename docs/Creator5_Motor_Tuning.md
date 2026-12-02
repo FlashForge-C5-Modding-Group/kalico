@@ -95,14 +95,18 @@ has only old tables, `[mclib]` adds a Klipper warning (listed in Fluidd and Main
 ## Calibrating
 
 `MCLIB_RIPPLE_CALIBRATE` first finds the speeds to calibrate at. A quick sweep sets the harmonics being calibrated
-to no correction and measures 12 speeds spread evenly on a log scale over `sweep` (10 to 150 mm/s), one pass each,
+to no correction and measures 20 speeds spread evenly on a log scale over `sweep` (10 to 150 mm/s), one pass each,
 each move only as long as the lowest harmonic needs (0.5 s cruise at 10 mm/s down to 0.15 s from about 55 mm/s). A
 speed scores the vibration of every harmonic at least 3x its noise level in both directions (the weaker direction
-counting), and up to `points` (default 4) of the highest-scoring speeds are picked, kept apart so neighbouring
-sweep speeds on one peak don't both count. With fewer than two speeds above noise it calibrates at `speeds`
-(8, 15, 30, 60, 120) instead. On a Creator 5 Pro's Y motor the sweep took 31 s and picked 12.8, 26.8, 56 and
-91.7 mm/s; at 12.8 mm/s h4 (63 Hz, in the frame resonance) read 10200 nm uncorrected, a peak the fixed speeds 8 and
-15 step over. The whole run took 148 s against 158 s at the five fixed speeds.
+counting), and up to `points` (default 4) of the highest-scoring speeds are picked, at least three sweep steps
+apart so neighbouring speeds on one peak don't both count. With fewer than two speeds above noise it calibrates at
+`speeds` (8, 15, 30, 60, 120) instead.
+
+On a Creator 5 Pro the sweep took 33-40 s a motor and picked 13.3, 27.1, 55.3 and 97.8 mm/s on X and 13.3, 27.1, 48
+and 97.8 on Y: h4, h2 and h1 crossing the 55-80 Hz frame resonance both motors shake (63-68 Hz on X, h1 at 59 Hz on
+Y). At 12.8 mm/s h4 read 8200-11300 nm uncorrected, a peak the fixed speeds 8 and 15 step over. Each measurement
+move starts without waiting for the move to its start (the windows come from the move times), which saves about
+0.25 s a move; a run took 147-153 s a motor against 158 s at the five fixed speeds.
 
 Then it calibrates every harmonic at once at each speed. Each harmonic vibrates at its own
 frequency, so one measurement sees all of them: the vibration with the corrections as they are, then two
