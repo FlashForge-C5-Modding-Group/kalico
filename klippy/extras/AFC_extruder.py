@@ -246,27 +246,43 @@ class AFCExtruder:
         self.enable_sensors_in_gui      = config.getboolean("enable_sensors_in_gui",    self.afc.enable_sensors_in_gui) # Set to True toolhead sensors switches as filament sensors in mainsail/fluidd gui, overrides value set in AFC.cfg
         self.enable_runout              = config.getboolean("enable_tool_runout",       self.afc.enable_tool_runout)
         # Older configs set the extrusion delay directly. Creator 5 can instead
-        # specify the desired removable tail after its runout retraction.
+        # use its sensor-to-nozzle path and desired tail after retraction.
         self.runout_distance            = config.getfloat("runout_distance", 0., minval=0.)
         self.runout_remaining_length = config.getfloat(
             "runout_remaining_length", None, minval=0.)
+        self.runout_sensor_to_nozzle_distance = config.getfloat(
+            "runout_sensor_to_nozzle_distance", 0., minval=0.)
+        # Accepted for configurations written before the physical path was
+        # separated from the runout macro's retraction length.
         self.runout_tail_length_at_sensor = config.getfloat(
             "runout_tail_length_at_sensor", None, above=0.)
         if self.runout_remaining_length is not None:
-            if self.runout_tail_length_at_sensor is None:
-                raise config.error("runout_tail_length_at_sensor is required "
-                                   "with runout_remaining_length")
             if self.runout_distance:
                 raise config.error("Use runout_remaining_length or "
                                    "runout_distance, not both")
-            if self.runout_remaining_length >= self.runout_tail_length_at_sensor:
+            if self.runout_sensor_to_nozzle_distance > 0:
+                if self.runout_tail_length_at_sensor is not None:
+                    raise config.error("Use runout_sensor_to_nozzle_distance "
+                                       "or runout_tail_length_at_sensor, not both")
+                macro = "gcode_macro C5_FILAMENT_RUNOUT"
+                if not config.has_section(macro):
+                    raise config.error("%s is required to calculate Creator 5 "
+                                       "runout distance" % macro)
+                retract = config.getsection(macro).getfloat(
+                    "variable_retract_length", None, minval=0.)
+                if retract is None:
+                    raise config.error("%s needs variable_retract_length "
+                                       "for runout distance calibration" % macro)
+                tail_at_sensor = self.runout_sensor_to_nozzle_distance + retract
+            elif self.runout_tail_length_at_sensor is not None:
+                tail_at_sensor = self.runout_tail_length_at_sensor
+            else:
+                raise config.error("runout_sensor_to_nozzle_distance is "
+                                   "required with runout_remaining_length")
+            if self.runout_remaining_length >= tail_at_sensor:
                 raise config.error("runout_remaining_length must be smaller "
-                                   "than runout_tail_length_at_sensor")
-            self.runout_distance = (self.runout_tail_length_at_sensor
-                                    - self.runout_remaining_length)
-        # Legacy estimate for installations using a direct extrusion delay.
-        self.runout_sensor_to_nozzle_distance = config.getfloat(
-            "runout_sensor_to_nozzle_distance", 0., minval=0.)
+                                   "than the sensor path plus retraction")
+            self.runout_distance = tail_at_sensor - self.runout_remaining_length
         self.enable_runout_in_bypass    = config.getboolean("enable_runout_in_bypass", self.afc.enable_runout_in_bypass)
         self.debounce_delay             = config.getfloat("debounce_delay",             self.afc.debounce_delay)
         self.deadband                   = config.getfloat("deadband", 2)                                                # Deadband for extruder heater, default is 2 degrees Celsius
