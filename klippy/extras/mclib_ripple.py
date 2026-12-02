@@ -8,7 +8,7 @@
 # Copyright (C) 2026
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import cmath, logging, math, os, time
+import cmath, logging, math, os, re, time
 
 import numpy as np
 
@@ -257,9 +257,9 @@ class MCLibRipple:
             raise gcmd.error("SPEED_STEP: at most 40 speeds")
         return speeds
 
-    def _write_csv(self, name, rows):
+    def _write_csv(self, name, rows, label=None):
         path = os.path.join('/tmp', 'mclib_ripple_%s_%s.csv'
-                            % (name, time.strftime('%Y%m%d_%H%M%S')))
+                            % (name, label or time.strftime('%Y%m%d_%H%M%S')))
         try:
             with open(path, 'w') as f:
                 f.write("speed,direction,harmonic,disp_nm,noise_nm\n")
@@ -516,10 +516,13 @@ class MCLibRipple:
             raise
         if not kept:
             restore()
-            raise gcmd.error(
-                "%s VFA calibration didn't reduce the vibration; kept the "
+            # Not beating the tables in place is a result, not a failure: a
+            # macro calibrating both motors carries on and docks its tool
+            gcmd.respond_raw(
+                "!! %s VFA calibration didn't reduce the vibration; kept the "
                 "previous correction and saved nothing (check the "
                 "accelerometer and that the board fans are held)" % (name,))
+            return
         if gcmd.get_int('SAVE', 1):
             mclib.save_vfa(ks)
             gcmd.respond_info("Run SAVE_CONFIG to keep the %s VFA "
@@ -548,12 +551,16 @@ class MCLibRipple:
 
     cmd_SWEEP_help = ("Measure each electrical harmonic of an X/Y motor over "
                       "a range of speeds (STEPPER, SPEED_MIN, SPEED_MAX, "
-                      "SPEED_STEP, HARMONICS, PASSES); writes a CSV to /tmp")
+                      "SPEED_STEP, HARMONICS, PASSES); writes a CSV to /tmp, "
+                      "named after NAME if given")
     def cmd_SWEEP(self, gcmd):
         name, mclib = self._motor(gcmd)
         harmonics = self._harmonics(gcmd, ",".join(
             str(k) for k in range(1, HARMONIC_COUNT + 1)))
         passes = gcmd.get_int('PASSES', 1, minval=1, maxval=10)
+        label = gcmd.get('NAME', None)
+        if label is not None and not re.match(r'^[A-Za-z0-9_-]{1,32}$', label):
+            raise gcmd.error("NAME: up to 32 letters, digits, _ and -")
         speeds = self._sweep_speeds(gcmd)
         self._check_homed(gcmd)
         rows = self._with_fans(
@@ -573,7 +580,7 @@ class MCLibRipple:
                     parts.append("%s below noise"
                                  % ("forward" if d else "reverse",))
             lines.append("h%d: %s" % (k, ", ".join(parts)))
-        path = self._write_csv(name, rows)
+        path = self._write_csv(name, rows, label)
         if path:
             lines.append("Every speed: %s" % (path,))
         gcmd.respond_info("\n".join(lines))

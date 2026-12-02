@@ -69,7 +69,7 @@ Commands:
 | Command | |
 | --- | --- |
 | `MCLIB_RIPPLE_MEASURE STEPPER=stepper_x SPEED=80 [PASSES=3]` | Every harmonic at one motor speed, with its noise level. |
-| `MCLIB_RIPPLE_SWEEP STEPPER=stepper_x [SPEED_MIN=10 SPEED_MAX=150 SPEED_STEP=10] [HARMONICS=1,2,3,4] [PASSES=1]` | Every harmonic over a range of speeds; prints each harmonic's peak above 3x noise and writes all of it to `/tmp/mclib_ripple_<stepper>_<time>.csv`. The default range is `sweep` in `[mclib_ripple]`. |
+| `MCLIB_RIPPLE_SWEEP STEPPER=stepper_x [SPEED_MIN=10 SPEED_MAX=150 SPEED_STEP=10] [HARMONICS=1,2,3,4] [PASSES=1] [NAME=before]` | Every harmonic over a range of speeds; prints each harmonic's peak above 3x noise and writes all of it to `/tmp/mclib_ripple_<stepper>_<time>.csv` (`<NAME>` instead of the time when given). The default range is `sweep` in `[mclib_ripple]`. |
 | `MCLIB_RIPPLE_CALIBRATE STEPPER=stepper_x [HARMONICS=1,2,4,6,8] [SPEEDS=8,15,30,60,120]` | Calibrate the VFA correction (below). |
 | `MCLIB_SET_RIPPLE STEPPER=stepper_x` | Show the delay and tables; `HARMONIC= DIR= AMP= PHASE=` sets one value at every speed, `CLEAR=1` hands the tables back to the stock damping, `SAVE=1` stores them for `SAVE_CONFIG`. |
 
@@ -106,8 +106,9 @@ Then the delay: a delay the mainboard doesn't run ahead of turns harmonic `k`'s 
 shows as the corrections rotating with speed. The delay (0 to 400 us) that makes each harmonic's corrections
 agree best across speeds is taken when it tightens them by at least 20%, and the points are turned to match.
 Last, the new tables and delay are measured against the ones they replace at the same speeds, and the new set
-is kept only if it leaves at least 10% less vibration. `SAVE=1` (default) stores `vfa_delay` and the tables for
-`SAVE_CONFIG`.
+is kept only if it leaves at least 10% less vibration. Otherwise the previous set stays, nothing is saved, and the
+command says so with a `!!` line without stopping a macro it runs in. `SAVE=1` (default) stores `vfa_delay` and
+the tables for `SAVE_CONFIG`.
 
 On a Creator 5 Pro, the default run (harmonics 1, 2, 4, 6, 8 at 8 to 120 mm/s) took about 150 s a motor and kept
 the 75 us delay: the corrections already agreed across speeds within 4-5%, so the lead alone made them
