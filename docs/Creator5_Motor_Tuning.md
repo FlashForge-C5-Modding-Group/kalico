@@ -63,6 +63,10 @@ The measurement is adapted from the U1 phase stepping port's calibration
 - Results are displacement in nm, from all three accelerometer axes, with a noise level measured at the
   half orders either side of each harmonic (h-0.5, h+0.5), where no motor harmonic falls.
 - Harmonics above 40% of the accelerometer's sample rate (640 Hz at 1600 Hz) aren't measured.
+- The test moves are toolhead moves, not G-code: `G91`, a `G92` offset or an `M220` speed factor left from a
+  print don't shift the path or change the speed each harmonic's frequency is worked out from.
+- A capture whose samples have a hole (one step more than 3 times the usual spacing) or cover less than 90%
+  of a steady-speed window is taken again, up to 3 times.
 
 Commands:
 

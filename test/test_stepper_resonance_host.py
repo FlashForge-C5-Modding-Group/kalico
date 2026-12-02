@@ -68,6 +68,11 @@ class DampingHelpsTest(unittest.TestCase):
         self.assertFalse(srt.damping_helps([1000], [980]))
         self.assertFalse(srt.damping_helps([1000], [1300]))
 
+    def test_one_direction_paying_for_the_other_is_dropped(self):
+        # The total drops a lot, but backward ends 20% worse than bare
+        self.assertFalse(srt.damping_helps([1000, 300], [100, 360]))
+        self.assertTrue(srt.damping_helps([1000, 300], [100, 320]))
+
     def test_no_bare_vibration(self):
         self.assertFalse(srt.damping_helps([0.0], [0.0]))
 
@@ -494,10 +499,27 @@ class ResonanceAmpWindowTest(unittest.TestCase):
             self.samples(), [200.0], 0.0, 'X', window=(0.7, 2.3))[0]
         self.assertAlmostEqual(amp, 50.0, delta=2.5)
 
-    def test_short_window_falls_back(self):
-        amp = self.tester.calculate_resonance_amps(
-            self.samples(), [200.0], 0.0, 'X', window=(1.0, 1.01))
-        self.assertIsNotNone(amp)
+    def test_short_window_is_measured_again(self):
+        self.assertIsNone(self.tester.calculate_resonance_amps(
+            self.samples(), [200.0], 0.0, 'X', window=(1.0, 1.01)))
+
+    def test_samples_with_a_hole_are_measured_again(self):
+        data = self.samples()
+        data = data[(data[:, 0] < 1.5) | (data[:, 0] > 1.56)]
+        self.assertIsNone(self.tester.calculate_resonance_amps(
+            data, [200.0], 0.0, 'X', window=(0.7, 2.3)))
+
+    def test_samples_ending_early_are_measured_again(self):
+        data = self.samples()
+        data = data[data[:, 0] < 1.5]
+        self.assertIsNone(self.tester.calculate_resonance_amps(
+            data, [200.0], 0.0, 'X', window=(0.7, 2.3)))
+
+    def test_harmonic_near_the_sample_rate_is_left_unmeasured(self):
+        amps = self.tester.calculate_resonance_amps(
+            self.samples(), [200.0, 700.0], 0.0, 'X', window=(0.7, 2.3))
+        self.assertAlmostEqual(amps[0], 50.0, delta=2.5)
+        self.assertTrue(np.isnan(amps[1]))
 
 
 if __name__ == "__main__":

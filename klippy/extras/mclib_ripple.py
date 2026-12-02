@@ -39,11 +39,27 @@ HARMONIC_COUNT = 8
 # tighten the corrections across speeds to replace the current delay
 DELAY_RANGE, DELAY_STEP = (0., 400e-6), 2e-6
 MIN_DELAY_GAIN = 0.2
+# Captures taken before giving up when the accelerometer keeps dropping
+# samples
+CAPTURE_TRIES = 3
 
 
 def window_slice(times, begin, end):
     return slice(np.searchsorted(times, begin, side='left'),
                  np.searchsorted(times, end, side='right'))
+
+
+def samples_ok(t, begin, end):
+    """Whether the samples t of the window begin..end cover at least 90% of
+    it with no hole: a dropped batch shows up as one step more than 3 times
+    the usual spacing. Windows too short to judge pass (they're refused
+    later for being short)."""
+    if len(t) < 2:
+        return True
+    if t[-1] - t[0] < 0.9 * (end - begin):
+        return False
+    steps = np.diff(t)
+    return steps.max() <= 3. * np.median(steps)
 
 
 def phase_amplitude(times, values, phase):
@@ -183,8 +199,10 @@ class MCLibRipple:
 
     # Measurement
     def _move(self, x, y, speed):
-        self.gcode.run_script_from_command(
-            "G1 X%.3f Y%.3f F%.1f" % (x, y, speed * 60.))
+        # A toolhead move, not G1: G91, G92 offsets and an M220 speed factor
+        # would shift the path or change the speed each harmonic's frequency
+        # is worked out from. _with_fans hands the position back to G-code.
+        self.printer.lookup_object('toolhead').manual_move([x, y], speed)
 
     def _capture(self, name, mclib, motor_speed, cruise=None):
         """One move out and back at motor_speed (mm/s of motor travel), from
@@ -239,11 +257,21 @@ class MCLibRipple:
         base = self._cycles_per_mm(mclib) * motor_speed
         sums = {}
         for _ in range(passes):
-            times, values, windows = self._capture(name, mclib, motor_speed,
-                                                   cruise)
+            # A capture whose samples have a hole, or don't cover a window,
+            # is taken again
+            for _ in range(CAPTURE_TRIES):
+                times, values, windows = self._capture(name, mclib, motor_speed,
+                                                       cruise)
+                cuts = {d: window_slice(times, begin, end)
+                        for d, (begin, end) in windows.items()}
+                if all(samples_ok(times[cuts[d]], *windows[d]) for d in windows):
+                    break
+            else:
+                raise self.gcode.error(
+                    "%s: accelerometer samples missing in %d moves in a row "
+                    "(check %s)" % (name, CAPTURE_TRIES, self.accel_chip))
             for d, (begin, end) in windows.items():
-                sl = window_slice(times, begin, end)
-                t, v = times[sl], values[sl]
+                t, v = times[cuts[d]], values[cuts[d]]
                 if len(t) < 64:
                     raise self.gcode.error("cruise window too short")
                 span = t[-1] - t[0]
@@ -339,6 +367,8 @@ class MCLibRipple:
             self._release_fans(fans)
             self.gcode.run_script_from_command(
                 "SET_VELOCITY_LIMIT ACCEL=%.1f" % (saved[1],))
+            # The test moves went around G-code (see _move)
+            self.printer.lookup_object('gcode_move').reset_last_position()
 
     # Calibration
     @staticmethod

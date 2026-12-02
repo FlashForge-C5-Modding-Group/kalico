@@ -1,5 +1,5 @@
-# VFA calibration: the current loop delay fit and the speeds picked from the
-# quick sweep.
+# VFA calibration: the current loop delay fit, the speeds picked from the
+# quick sweep, and the accelerometer sample check.
 import cmath
 import importlib.util
 import math
@@ -8,6 +8,8 @@ import sys
 import types
 import unittest
 from unittest import mock
+
+import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 with mock.patch.dict(sys.modules, {
@@ -91,6 +93,18 @@ class PickSpeedsTest(unittest.TestCase):
     def test_nothing_above_noise(self):
         self.assertEqual(ripple.pick_speeds(
             self.rows({v: 2e-6 for v in self.SPEEDS}), 4), [])
+
+
+class SamplesOkTest(unittest.TestCase):
+    T = np.arange(0., 1., 1. / 1600.)
+
+    def test_full_window(self):
+        self.assertTrue(ripple.samples_ok(self.T[160:1440], .1, .9))
+
+    def test_hole_or_late_start_is_refused(self):
+        holed = np.concatenate([self.T[160:800], self.T[810:1440]])
+        self.assertFalse(ripple.samples_ok(holed, .1, .9))
+        self.assertFalse(ripple.samples_ok(self.T[400:1440], .1, .9))
 
 
 if __name__ == "__main__":

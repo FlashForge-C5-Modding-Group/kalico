@@ -282,11 +282,40 @@ def combine_direction_amps(amps, fits):
     return float(sum(amps) / len(amps))
 
 # Whether compensation is worth keeping: the summed vibration energy over the
-# measured directions must drop by at least min_gain (5% by default).
-def damping_helps(bare, final, min_gain=0.05):
+# measured directions must drop by at least min_gain (5% by default), and no
+# single direction may end up more than max_loss (10%) above its vibration
+# without compensation, so one direction isn't bought with the other.
+def damping_helps(bare, final, min_gain=0.05, max_loss=0.10):
     bare_e = sum(r * r for r in bare)
     final_e = sum(r * r for r in final)
-    return bare_e > 0. and final_e <= bare_e * (1.0 - min_gain) ** 2
+    if not (bare_e > 0. and final_e <= bare_e * (1.0 - min_gain) ** 2):
+        return False
+    return all(f <= b * (1.0 + max_loss) for b, f in zip(bare, final))
+
+# Accelerometer samples inside a steady-speed window, checked before they're
+# analysed: they must cover most of the window, with no hole (a dropped batch
+# shows up as one long step between timestamps). Returns (first, end, rate)
+# for t[first:end] and its measured sample rate, or None to measure again.
+SEGMENT_MIN_COVER = 0.9
+SEGMENT_MAX_STEP = 3.0  # times the median step between samples
+SEGMENT_MIN_SAMPLES = 64
+# A harmonic is only measured below this share of the measured rate
+# (the chip's own filter cuts in above it)
+MAX_RATE_SHARE = 0.4
+
+def steady_segment(t, window):
+    first = int(np.searchsorted(t, window[0]))
+    end = int(np.searchsorted(t, window[1]))
+    if end - first < SEGMENT_MIN_SAMPLES:
+        return None
+    seg = t[first:end]
+    span = seg[-1] - seg[0]
+    if span < SEGMENT_MIN_COVER * (window[1] - window[0]):
+        return None
+    steps = np.diff(seg)
+    if steps.max() > SEGMENT_MAX_STEP * np.median(steps):
+        return None
+    return first, end, (len(seg) - 1) / span
 
 # The ripple frequency of harmonic tdx at a toolhead speed (the motor has 50
 # electrical cycles per turn)
@@ -640,6 +669,9 @@ class StepperResonanceTester:
             if limits[1] is not None:
                 cmd += " MINIMUM_CRUISE_RATIO=%.3f" % (limits[1],)
             self.gcode.run_script_from_command(cmd)
+        # Test moves bypass G-code (see do_move_and_accel_measure): let G-code
+        # pick up the toolhead's position again
+        self.printer.lookup_object('gcode_move').reset_last_position()
         # Restore input shaper if it was disabled for resonance testing
         input_shaper = self.printer.lookup_object('input_shaper', None)
         if input_shaper is not None:
@@ -687,11 +719,11 @@ class StepperResonanceTester:
         end_y = self.move[1][1]
         toolhead = self.printer.lookup_object('toolhead')
 
-        # Move to start position
-        self.gcode.run_script_from_command(
-            "G1 X%.3f Y%.3f F%.3f" % (start_x, start_y, BACK_VELOCITY * 60.0))
-        # Wait for all movements to finish
-        self.gcode.run_script_from_command("M400")
+        # Toolhead moves, not G1: G91, G92 offsets and an M220 speed factor
+        # would move the path or change the speed every ripple frequency is
+        # worked out from
+        toolhead.manual_move([start_x, start_y], BACK_VELOCITY)
+        toolhead.wait_moves()
 
         # Start accelerometer measurement
         chip_name = self.td_config[self.stepper]['accel_chip']
@@ -699,16 +731,15 @@ class StepperResonanceTester:
         aclient = chip.start_internal_client()
 
         toolhead.dwell(0.2)
-        # Record print_time at the start of the G1 move
+        # Record print_time at the start of the test move
         # (accelerometer timestamps are in the same print_time domain)
         t_move_start = toolhead.get_last_move_time()
-        # Move at resonance speed to excite resonance         
-        self.gcode.run_script_from_command(
-            "G1 X%.3f Y%.3f F%.3f" % (end_x, end_y, move_speed * 60.0))
+        # Move at resonance speed to excite resonance
+        toolhead.manual_move([end_x, end_y], move_speed)
         t_move_end = toolhead.get_last_move_time()
         toolhead.dwell(0.2)
         # Wait for all movements to finish
-        self.gcode.run_script_from_command("M400")
+        toolhead.wait_moves()
 
         # After move, finish accelerometer measurement
         aclient.finish_measurements()
@@ -793,13 +824,14 @@ class StepperResonanceTester:
         accel_d = accel_x * np.cos(angle_rad) + accel_y * np.sin(angle_rad)
         accel_q = -accel_x * np.sin(angle_rad) + accel_y * np.cos(angle_rad)
 
-        id0 = id1 = 0
         if window is not None:
-            # The whole steady-speed part of the move, from its known timing:
-            # more cycles than a fixed slice, so less noise in each result
-            id0 = int(np.searchsorted(t, window[0]))
-            id1 = int(np.searchsorted(t, window[1]))
-        if id1 - id0 < 256:
+            # The whole steady-speed part of the move, from its known timing,
+            # once its samples check out; otherwise the move is measured again
+            seg = steady_segment(t, window)
+            if seg is None:
+                return None
+            id0, id1, fs = seg
+        else:
             # 使用 accel_d 找到移动起始时间和终止时间 (aligned with move direction)
             index = np.where(np.abs(accel_d) > 0.5 * np.max(np.abs(accel_d)))[0]
             if len(index) == 0:
@@ -811,25 +843,26 @@ class StepperResonanceTester:
             # 截取匀速段进行分析，避免加减速段对频谱的影响
             id0 = max(start_idx, mid_idx - avg_num//2)
             id1 = min(end_idx, mid_idx + avg_num//2)
-        if id1 - id0 < 16:
-            return None
+            if id1 - id0 < 16:
+                return None
+            fs = len(t) / (t[-1] - t[0])  # 采样频率
 
+        # Harmonics too close to the sample rate stay unmeasured (NaN)
+        seen = [i for i, f in enumerate(freqs) if f <= MAX_RATE_SHARE * fs]
+        out = {a: [float('nan')] * len(freqs) for a in 'XYDQA'}
+        if not seen:
+            return out[axis]
+        seen_freqs = [freqs[i] for i in seen]
         # 分别提取XYDQ方向振动幅度，再计算振动矢量幅度
-        N = len(t)
-        fs = N / (t[-1] - t[0])  # 采样频率
         t_seg = t[id0:id1]
-        accel_x_amp, _ = harmonic_extract_using_fft(t_seg, accel_x[id0:id1], freqs, fs)
-        accel_y_amp, _ = harmonic_extract_using_fft(t_seg, accel_y[id0:id1], freqs, fs)
-        accel_d_amp, _ = harmonic_extract_using_fft(t_seg, accel_d[id0:id1], freqs, fs)
-        accel_q_amp, _ = harmonic_extract_using_fft(t_seg, accel_q[id0:id1], freqs, fs)
-
-        accel_amp = []
-        for ax, ay in zip(accel_x_amp, accel_y_amp):
-            accel_amp.append(np.sqrt(ax**2 + ay**2))
-
-        resonances_amp = {'X': accel_x_amp, 'Y': accel_y_amp, 'D': accel_d_amp, 'Q': accel_q_amp, 'A': accel_amp}
-
-        return resonances_amp[axis]
+        parts = {'X': accel_x, 'Y': accel_y, 'D': accel_d, 'Q': accel_q}
+        for a, values in parts.items():
+            amps, _ = harmonic_extract_using_fft(t_seg, values[id0:id1], seen_freqs, fs)
+            for i, amp in zip(seen, amps):
+                out[a][i] = amp
+        for i in seen:
+            out['A'][i] = np.sqrt(out['X'][i] ** 2 + out['Y'][i] ** 2)
+        return out[axis]
 
     def do_resonance_vs_vel_test(self, vel):
         # Perform move and accel measurement at positive direction
@@ -1875,6 +1908,74 @@ class StepperResonanceTester:
             mclib.calibrated_damping[tdx] = (
                 int(amp * 1000), int(phase1 * 1000), int(phase2 * 1000))
 
+    def _finish_harmonic(self, gcmd, tdx, directions, amp_by_dir, phase_by_dir,
+                         fit_by_dir, bare_by_dir, results, fallback):
+        """One amplitude for the measured directions, tried as it will run
+        and kept only if damping_helps; otherwise fallback (amp, phase1,
+        phase2). Applies and stages the outcome. Returns (amp, phase1,
+        phase2, {direction: vibration with it} for a kept result, else {})."""
+        # Phases per motor direction: phase1 is the motor's forward
+        phase1 = phase2 = 0.0
+        for direction in directions:
+            if int(not (direction ^ self.dir_inverted)) + 1 == 1:
+                phase1 = phase_by_dir[direction]
+            else:
+                phase2 = phase_by_dir[direction]
+        used = [d for d in directions if amp_by_dir[d] > 0.]
+        amp = 0.0
+        if len(used) == 1:
+            amp = amp_by_dir[used[0]]
+        elif used:
+            amp = combine_direction_amps(
+                [amp_by_dir[d] for d in used],
+                [fit_by_dir.get(d) for d in used])
+            gcmd.respond_info(
+                "td%d amplitude for both directions: %.4f "
+                "(forward %.4f, backward %.4f)"
+                % (tdx, amp, amp_by_dir.get(1, 0.0), amp_by_dir.get(0, 0.0)))
+
+        final_by_dir = {}
+        if amp > 0.:
+            self._set_damping(tdx, amp, phase1, phase2)
+            for direction in used:
+                self.update_move(self.stepper, direction)
+                vel = (self.vel if self.vel is not None else
+                       self.res_freq/50/tdx*self.rotation_dis/self.vel_ratio)
+                phase = phase_by_dir[direction]
+                res = self._apply_comp_and_measure(
+                    gcmd, vel, tdx, direction, amp, phase)
+                results.append([tdx, direction, 6, amp, phase, res])
+                final_by_dir[direction] = res
+            bare = [bare_by_dir[d] for d in used]
+            final = [final_by_dir[d] for d in used]
+            change = "%s -> %s" % (", ".join("%.0f" % r for r in bare),
+                                   ", ".join("%.0f" % r for r in final))
+            if damping_helps(bare, final):
+                gcmd.respond_info("td%d: vibration %s" % (tdx, change))
+            else:
+                gcmd.respond_info(
+                    "td%d: not kept, vibration %s (it has to drop overall and "
+                    "in neither direction rise by more than 10%%)"
+                    % (tdx, change))
+                final_by_dir = {}
+
+        if final_by_dir:
+            if len(directions) == 1:
+                # Only one direction measured: keep the other's saved phase
+                other = 1 - int(not (directions[0] ^ self.dir_inverted))
+                saved = self.td_config[self.stepper]['td_phase'][tdx // 2]
+                if other == 0:
+                    phase1 = saved[0]
+                else:
+                    phase2 = saved[1]
+        else:
+            amp, phase1, phase2 = fallback
+        self._set_damping(tdx, amp, phase1, phase2)
+        self._keep_result(tdx, amp, phase1, phase2)
+        gcmd.respond_info("td%d result: amp=%.4f, phase1=%.3f, phase2=%.3f"
+                          % (tdx, amp, phase1, phase2))
+        return amp, phase1, phase2, final_by_dir
+
     def _search_calibrate(self, gcmd):
         cal_dir = gcmd.get('DIR', None)
         if cal_dir is not None:
@@ -1924,83 +2025,21 @@ class StepperResonanceTester:
                 for h in meas_history:
                     results.append([tdx, direction] + h)
 
-            # Phases per motor direction: phase1 is the motor's forward
-            phase1 = phase2 = 0.0
-            for direction in directions:
-                if int(not (direction ^ self.dir_inverted)) + 1 == 1:
-                    phase1 = phase_by_dir[direction]
-                else:
-                    phase2 = phase_by_dir[direction]
-            used = [d for d in directions if amp_by_dir[d] > 0.]
-            if not used:
-                final_amp = 0.0
-            elif len(used) == 1:
-                final_amp = amp_by_dir[used[0]]
-            else:
-                final_amp = combine_direction_amps(
-                    [amp_by_dir[d] for d in used],
-                    [fit_by_dir[d] for d in used])
-                gcmd.respond_info(
-                    "td%d amplitude for both directions: %.4f "
-                    "(forward %.4f, backward %.4f)"
-                    % (tdx, final_amp, amp_by_dir.get(1, 0.0),
-                       amp_by_dir.get(0, 0.0)))
-
-            # Check the result as it will run, in each direction, against no
-            # compensation; keep it only if it lowers the vibration
-            final_by_dir = {}
-            if final_amp > 0.:
-                self._set_damping(tdx, final_amp, phase1, phase2)
-                final_res = []
-                for direction in used:
-                    self.update_move(self.stepper, direction)
-                    vel = (self.vel if self.vel is not None else
-                           self.res_freq/50/tdx*self.rotation_dis/self.vel_ratio)
-                    phase = phase_by_dir[direction]
-                    res = self._apply_comp_and_measure(
-                        gcmd, vel, tdx, direction, final_amp, phase)
-                    results.append([tdx, direction, 6, final_amp, phase, res])
-                    final_res.append(res)
-                    final_by_dir[direction] = res
-                bare = [bare_by_dir[d] for d in used]
-                if not damping_helps(bare, final_res):
-                    gcmd.respond_info(
-                        "td%d: compensation did not lower the vibration "
-                        "(%s -> %s), leaving td%d off"
-                        % (tdx, ", ".join("%.0f" % r for r in bare),
-                           ", ".join("%.0f" % r for r in final_res), tdx))
-                    final_amp = phase1 = phase2 = 0.0
-                else:
-                    gcmd.respond_info(
-                        "td%d: vibration %s -> %s"
-                        % (tdx, ", ".join("%.0f" % r for r in bare),
-                           ", ".join("%.0f" % r for r in final_res)))
+            final_amp, phase1, phase2, final_by_dir = self._finish_harmonic(
+                gcmd, tdx, directions, amp_by_dir, phase_by_dir, fit_by_dir,
+                bare_by_dir, results, fallback=(0.0, 0.0, 0.0))
 
             vel_tdx = (self.vel if self.vel is not None else
                        self.res_freq/50/tdx*self.rotation_dis/self.vel_ratio)
             for direction in directions:
-                kept = final_amp > 0. and direction in final_by_dir
+                kept = direction in final_by_dir
                 summary.append([
                     tdx, direction, vel_tdx,
                     vel_to_freq(vel_tdx, self.rotation_dis, self.vel_ratio, tdx),
                     bare_by_dir[direction],
                     final_by_dir[direction] if kept else bare_by_dir[direction],
                     int(kept), final_amp, phase_by_dir[direction] if kept else 0.])
-
-            if len(directions) == 1 and final_amp > 0.:
-                # Only one direction measured: keep the other's saved phase
-                other = 1 - int(not (directions[0] ^ self.dir_inverted))
-                saved = self.td_config[self.stepper]['td_phase'][tdx // 2]
-                if other == 0:
-                    phase1 = saved[0]
-                else:
-                    phase2 = saved[1]
-            self._set_damping(tdx, final_amp, phase1, phase2)
-            self._keep_result(tdx, final_amp, phase1, phase2)
             self.last_results[tdx] = (final_amp, phase1, phase2)
-            gcmd.respond_info(
-                "td%d result: amp=%.4f, phase1=%.3f, phase2=%.3f"
-                % (tdx, final_amp, phase1, phase2))
 
         filename = (CSV_DIR + "%s_search_calibrate-%s.csv"
                     % (self.stepper, time.strftime("%Y%m%d_%H%M%S")))
@@ -2222,7 +2261,16 @@ class StepperResonanceTester:
           2) 否则回退到已有 td_phase1/td_phase2 计算中点和半扩展
         """
         self.prepare_test(gcmd)
+        try:
+            self._refine_calibrate(gcmd)
+        except Exception:
+            self.gcode.run_script_from_command(
+                "MCLIB_APPLY_CALIBRATION STEPPER=%s" % (self.stepper,))
+            raise
+        finally:
+            self.end_test(gcmd)
 
+    def _refine_calibrate(self, gcmd):
         cal_dir = gcmd.get('DIR', None)
         if cal_dir is not None:
             directions = [int(cal_dir)]
@@ -2244,7 +2292,6 @@ class StepperResonanceTester:
             "~%d total per harmonic)"
             % (n_amp, load_angle_max, moves_per_dir, total_moves))
 
-        configfile = self.printer.lookup_object('configfile')
         results = []
 
         for tdx in self.tdx:
@@ -2298,6 +2345,7 @@ class StepperResonanceTester:
 
             amp_by_dir = {}
             phase_by_dir = {}
+            bare_by_dir = {}
             for direction in directions:
                 dir_name = "Forward" if direction == 1 else "Backward"
 
@@ -2312,55 +2360,19 @@ class StepperResonanceTester:
                         half_spread=half_spread, n_amp=n_amp)
                 amp_by_dir[direction] = opt_amp
                 phase_by_dir[direction] = opt_phase
+                bare_by_dir[direction] = meas_history[0][3]
 
                 for h in meas_history:
                     results.append([tdx, direction] + h)
 
-            # 保存结果到配置
-            if len(directions) == 2:
-                final_amp = max(amp_by_dir.get(1, 0.0),
-                                amp_by_dir.get(0, 0.0))
-                phase1_idx = int(not (1 ^ self.dir_inverted)) + 1
-                final_phase1 = phase_by_dir.get(1, 0.0)
-                final_phase2 = phase_by_dir.get(0, 0.0)
-                if phase1_idx == 2:
-                    final_phase1, final_phase2 = final_phase2, final_phase1
-
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_amp' % tdx,
-                               "%.4f" % final_amp)
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_phase1' % tdx,
-                               "%.3f" % final_phase1)
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_phase2' % tdx,
-                               "%.3f" % final_phase2)
-
-                cmd_str = ("MCLIB_SET_RESONANCE_DAMP STEPPER=%s TDX=%d "
-                           "AMP=%.3f PHASE1=%.3f PHASE2=%.3f"
-                           % (self.stepper, tdx, final_amp,
-                              final_phase1, final_phase2))
-                self.gcode.run_script_from_command(cmd_str)
-
-                gcmd.respond_info(
-                    "td%d result: amp=%.4f, phase1=%.3f, phase2=%.3f"
-                    % (tdx, final_amp, final_phase1, final_phase2))
-            else:
-                direction = directions[0]
-                phase_idx = int(not (direction ^ self.dir_inverted)) + 1
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_amp' % tdx,
-                               "%.4f" % amp_by_dir[direction])
-                configfile.set('mclib %s' % self.stepper,
-                               'td%d_phase%d' % (tdx, phase_idx),
-                               "%.3f" % phase_by_dir[direction])
-
-                gcmd.respond_info(
-                    "td%d result: amp=%.4f, phase%d=%.3f"
-                    % (tdx, amp_by_dir[direction],
-                       phase_idx, phase_by_dir[direction]))
-
-        self.end_test(gcmd)
+            # Refining starts from the saved values, so a result that isn't
+            # worth keeping leaves them in place
+            saved = self.td_config[self.stepper]
+            self._finish_harmonic(
+                gcmd, tdx, directions, amp_by_dir, phase_by_dir, {},
+                bare_by_dir, results,
+                fallback=(saved['td_amp'][td_idx], saved['td_phase'][td_idx][0],
+                          saved['td_phase'][td_idx][1]))
 
         filename = (CSV_DIR + "%s_refine_calibrate-%s.csv"
                     % (self.stepper, time.strftime("%Y%m%d_%H%M%S")))
