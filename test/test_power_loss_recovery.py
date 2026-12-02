@@ -195,6 +195,26 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(obj.written, [state])
         self.assertIs(obj.pending, state)
 
+    def test_bed_first_then_hotends_two_at_a_time(self):
+        # all four hotends at once overloads the power supply
+        obj = recoverer(150.)
+        names = ['heater_bed', 'extruder', 'extruder1', 'extruder2', 'extruder3']
+        obj.printer.objects['heaters'] = types.SimpleNamespace(
+            get_status=lambda e: {'available_heaters': names})
+        obj._heat_up({'extruder3': 240., 'extruder1': 220., 'heater_bed': 60.,
+                      'extruder2': 230., 'extruder': 210., 'chamber': 0.})
+        self.assertEqual(obj.gcode.lines, [
+            'SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60.0',
+            'TEMPERATURE_WAIT SENSOR="heater_bed" MINIMUM=58.0',
+            'SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210.0',
+            'SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=220.0',
+            'TEMPERATURE_WAIT SENSOR="extruder" MINIMUM=208.0',
+            'TEMPERATURE_WAIT SENSOR="extruder1" MINIMUM=218.0',
+            'SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=230.0',
+            'SET_HEATER_TEMPERATURE HEATER=extruder3 TARGET=240.0',
+            'TEMPERATURE_WAIT SENSOR="extruder2" MINIMUM=228.0',
+            'TEMPERATURE_WAIT SENSOR="extruder3" MINIMUM=238.0'])
+
 
 if __name__ == '__main__':
     unittest.main()

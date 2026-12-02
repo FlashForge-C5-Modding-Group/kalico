@@ -351,21 +351,7 @@ class PowerLossRecovery:
             heater = 'extruder' if tool == 0 else 'extruder%d' % tool
             self.gcode.run_script_from_command(
                 'AFC_SELECT_TOOL TOOL=%s' % heater)
-        heater_targets = state.get('heater_targets', {})
-        for name, target in heater_targets.items():
-            if target > 0:
-                self.gcode.run_script_from_command(
-                    'SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.1f'
-                    % (name, target))
-        heaters = self.printer.lookup_object('heaters')
-        sensors = dict((n.split()[-1], n) for n in
-                       heaters.get_status(self.reactor.monotonic())
-                       ['available_heaters'])
-        for name, target in heater_targets.items():
-            if target > 0:
-                self.gcode.run_script_from_command(
-                    'TEMPERATURE_WAIT SENSOR="%s" MINIMUM=%.1f'
-                    % (sensors.get(name, name), target - 2.))
+        self._heat_up(state.get('heater_targets', {}))
         toolhead = self.printer.lookup_object('toolhead')
         cur_z = toolhead.get_position()[2]
         safe_z = max(z + self.min_z_clearance, cur_z)
@@ -413,6 +399,27 @@ class PowerLossRecovery:
         self.pending = state
         self._write_state(state)
         return state
+
+    def _heat_up(self, heater_targets):
+        # The bed and other heaters first, then the hotends two at a time,
+        # each group up to temperature before the next: all four hotends
+        # heating at once draw more than the power supply gives and it shuts off
+        heaters = self.printer.lookup_object('heaters')
+        sensors = dict((n.split()[-1], n) for n in
+                       heaters.get_status(self.reactor.monotonic())
+                       ['available_heaters'])
+        on = [(n, t) for n, t in heater_targets.items() if t > 0]
+        others = [(n, t) for n, t in on if not n.startswith('extruder')]
+        tools = sorted((h for h in on if h[0].startswith('extruder')),
+                       key=lambda h: int(h[0][len('extruder'):] or 0))
+        for group in [others] + [tools[i:i + 2] for i in range(0, len(tools), 2)]:
+            for name, target in group:
+                self.gcode.run_script_from_command(
+                    'SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.1f' % (name, target))
+            for name, target in group:
+                self.gcode.run_script_from_command(
+                    'TEMPERATURE_WAIT SENSOR="%s" MINIMUM=%.1f'
+                    % (sensors.get(name, name), target - 2.))
 
     def _travel_to(self, x, y):
         # G-code X/Y. Beside the docks (past prep_approach_x) the way back is
