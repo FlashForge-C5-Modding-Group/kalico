@@ -199,9 +199,11 @@ class MCLibRipple:
         self.center = config.getfloatlist('center', (130., 130.), count=2)
         self.accel = config.getfloat('accel', 5000., above=0.)
         # Speeds calibrated at: up to `points` from a quick sweep, where the
-        # harmonics vibrate most. `speeds` (mm/s of motor travel) is the
-        # fallback when nothing shows clearly above noise
-        self.points = config.getint('points', 4, minval=2, maxval=MAX_POINTS)
+        # harmonics vibrate most (as many as the mainboard's table holds:
+        # the 4x-8x corrections change fast with speed). `speeds` (mm/s of
+        # motor travel) is the fallback when nothing shows clearly above noise
+        self.points = config.getint('points', MAX_POINTS, minval=2,
+                                    maxval=MAX_POINTS)
         # How the speeds' corrections become a table (FIT on the command).
         # SPEEDS by default: on the test printer the check speed sent most
         # pooled harmonics back, they do change with speed there
@@ -393,20 +395,42 @@ class MCLibRipple:
                     rows.append((v, d, k, float(np.linalg.norm(vec)), noise))
         return rows
 
-    def _quick_sweep(self, name, mclib, ks):
-        """Sweep rows for picking calibration speeds: SWEEP_POINTS speeds
-        over `sweep`, one pass each, with ks set to no correction (as each
-        calibration starts) so the sweep shows the motor's own ripple."""
+    def _quick_sweep(self, name, mclib, ks, tables=None, delay=None):
+        """Sweep rows: SWEEP_POINTS speeds over `sweep`, one pass each. With
+        no tables, ks are set to no correction (as each calibration starts)
+        so the sweep shows the motor's own ripple; else tables ({k: points},
+        missing = none) and delay are put in place first."""
         lo, hi, _ = self.sweep
         speeds = [round(lo * (hi / lo) ** (i / (SWEEP_POINTS - 1.)), 1)
                   for i in range(SWEEP_POINTS)]
         base = self._cycles_per_mm(mclib)
-        for k in ks:
-            self._set(mclib, k, {0: 0j, 1: 0j})
+        if tables is None:
+            for k in ks:
+                self._set(mclib, k, {0: 0j, 1: 0j})
+        else:
+            mclib.set_vfa_delay(delay)
+            for k in ks:
+                mclib.set_ripple_table(k, tables.get(k, []))
         # Moves only as long as the noise orders half a cycle either side of
         # each harmonic need: a few electrical cycles, plus the window margins
         return self._sweep(name, mclib, speeds, ks, 1, lambda v: min(
             self.cruise_time, max(.15, 6. / (base * v) + .06)))
+
+    def _sweep_vibration(self, name, mclib, ks, tables, delay):
+        """{(k, direction): vibration (mm) summed over the quick sweep's
+        speeds} with tables and delay in place, each harmonic only where
+        calibration measures it (20 Hz to MAX_HZ). The sweep's moves are
+        short, so each reading has its noise taken off (in quadrature): a
+        speed where a harmonic is lost in the noise adds nothing, for any of
+        the tables compared."""
+        cpm = self._cycles_per_mm(mclib)
+        out = {}
+        for v, d, k, disp, noise in self._quick_sweep(name, mclib, ks, tables,
+                                                      delay):
+            if 20. <= k * cpm * v <= MAX_HZ:
+                out[(k, d)] = out.get((k, d), 0.) + math.sqrt(
+                    max(disp * disp - noise * noise, 0.))
+        return out
 
     @staticmethod
     def _plan(speed_min, speed_max, step):
@@ -753,15 +777,35 @@ class MCLibRipple:
                     return False
                 # Old, new and no correction, measured old, new, off, off,
                 # new, old so a drift during the run weighs on all alike;
-                # each harmonic then keeps whichever wins consistently
+                # each harmonic then keeps whichever wins consistently. 1x
+                # and 2x at the calibrated speeds, where their measurements
+                # are long enough to trust (their corrections change slowly
+                # with speed, so the points between hold). 4x and up over the
+                # whole quick sweep: their corrections turn fast with speed,
+                # the table is interpolated between its points and held past
+                # its ends, and a table best at every calibrated speed added
+                # vibration in between; at their frequencies the sweep's
+                # short moves measure them well
+                slow = [k for k in ks if k <= 2]
+                fast = [k for k in ks if k > 2]
                 off_tables = {k: without([], {0, 1}) for k in ks}
                 sets = {'old': (previous, previous_delay),
                         'new': (tables, delay), 'off': (off_tables, delay)}
                 seen = {'old': {}, 'new': {}, 'off': {}}
                 for which in ('old', 'new', 'off', 'off', 'new', 'old'):
                     t, dl = sets[which]
-                    for key, mm in self._harmonic_vibration(
-                            name, mclib, ks, used, t, dl).items():
+                    got = {}
+                    if slow:
+                        got.update((key, mm) for key, mm in
+                                   self._harmonic_vibration(
+                                       name, mclib, ks, used, t, dl).items()
+                                   if key[0] <= 2)
+                    if fast:
+                        got.update((key, mm) for key, mm in
+                                   self._sweep_vibration(
+                                       name, mclib, ks, t, dl).items()
+                                   if key[0] > 2)
+                    for key, mm in got.items():
                         seen[which].setdefault(key, []).append(mm)
                 for which in seen:
                     seen[which] = {key: v for key, v in seen[which].items()
@@ -790,11 +834,12 @@ class MCLibRipple:
                                      mean(w, k, d) for w in ('new', 'old',
                                                              'off')
                                      for d in (1, 0))))
+                lo, hi, _ = self.sweep
                 gcmd.respond_info(
-                    "%s over %s mm/s, each the mean of 2 measured "
-                    "alternately (nm): %s" % (
-                        name, ", ".join("%g" % v for v in used),
-                        "; ".join(parts)))
+                    "%s, 1x-2x at %s mm/s and 4x-8x over %d speeds from %g to "
+                    "%g mm/s, each the mean of 2 measured alternately (nm): "
+                    "%s" % (name, ", ".join("%g" % v for v in used),
+                            SWEEP_POINTS, lo, hi, "; ".join(parts)))
                 if delay == previous_delay and all(
                         final[k] == previous.get(k, []) for k in ks):
                     return False
