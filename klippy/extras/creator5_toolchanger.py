@@ -341,7 +341,7 @@ class Creator5Toolchanger:
             'position_calibration_accel', 1000., above=0.)
         self.prep_approach_x = config.getfloat('prep_approach_x', 250.)
         self.prep_approach_y = config.getfloat('prep_approach_y', 250.)
-        self.purge_x = config.getfloat('purge_x', 276.5)
+        self.purge_x = config.getfloat('purge_x', 276.)
         self.purge_y = config.getfloat('purge_y', 250., maxval=260.)
         # The bucket sweep must stop short of the usable X280 edge. This
         # limit applies only to purge/flow, not to the docks beyond X280.
