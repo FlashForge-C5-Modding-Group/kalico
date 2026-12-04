@@ -238,6 +238,13 @@ class Creator5Toolchanger:
             'offset_calibration_lift', 3., above=0.)
         self.offset_calibration_lift_speed = config.getfloat(
             'offset_calibration_lift_speed', 10., above=0.)
+        # Offset calibration measures at a fixed temperature: the nozzle hot
+        # (stock docks at 120 C, so the heads can go back hot) and the bed
+        # warm, as when printing. 0 leaves that heater alone.
+        self.offset_calibration_hotend_temp = config.getfloat(
+            'offset_calibration_hotend_temp', 120., minval=0.)
+        self.offset_calibration_bed_temp = config.getfloat(
+            'offset_calibration_bed_temp', 50., minval=0.)
         self.max_mount_correction = config.getfloat(
             'max_mount_correction', 2., above=0.)
         self.max_offset_correction = config.getfloat(
@@ -2594,7 +2601,42 @@ class Creator5Toolchanger:
         if still_attached is not None:
             raise gcmd.error('Dock T%d before loadcell reference' % attached)
 
+    def _offset_heating(self):
+        return (self.offset_calibration_hotend_temp > 0.
+                or self.offset_calibration_bed_temp > 0.)
+
+    def _offset_heat(self, tools):
+        """Start the offset calibration temperatures (bed and the given
+        tools' hotends) without waiting."""
+        heaters = self.printer.lookup_object('heaters')
+        wanted = []
+        if self.offset_calibration_bed_temp > 0.:
+            wanted.append(('heater_bed', self.offset_calibration_bed_temp))
+        if self.offset_calibration_hotend_temp > 0.:
+            wanted += [('extruder' if t == 0 else 'extruder%d' % t,
+                        self.offset_calibration_hotend_temp) for t in tools]
+        for name, temp in wanted:
+            heaters.set_temperature(heaters.lookup_heater(name), temp)
+
+    def _offset_head_off(self, tool):
+        # A head is switched off as soon as it is measured and docked.
+        if self.offset_calibration_hotend_temp > 0.:
+            heaters = self.printer.lookup_object('heaters')
+            heaters.set_temperature(heaters.lookup_heater(
+                'extruder' if tool == 0 else 'extruder%d' % tool), 0.)
+
+    def _offset_wait_hotend(self, tool):
+        if self.offset_calibration_hotend_temp > 0.:
+            self._run('TEMPERATURE_WAIT SENSOR=%s MINIMUM=%.0f' % (
+                'extruder' if tool == 0 else 'extruder%d' % tool,
+                self.offset_calibration_hotend_temp - 2.))
+
     def _calibrate_offset_reference(self, gcmd, levelboard=True):
+        # The bed at its calibration temperature before the reference, so the
+        # reference and the tools are measured on the same, settled bed.
+        if self.offset_calibration_bed_temp > 0.:
+            self._run('TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=%.0f'
+                      % (self.offset_calibration_bed_temp - 2.))
         # This ordinary stock probe check also verifies that the plate was
         # removed. It must precede any levelboard contact, for a single head
         # just as it does for a full four-head calibration.
@@ -2623,8 +2665,11 @@ class Creator5Toolchanger:
         # authoritative set loaded at startup, and a later failure must leave
         # neither a partial runtime set nor partial pending config values.
         with self._calibration_transaction():
-            self._dock_for_offset_reference(gcmd, attached)
+            # All four hotends and the bed heat while the reference runs.
+            if self._offset_heating():
+                self._offset_heat(range(4))
             try:
+                self._dock_for_offset_reference(gcmd, attached)
                 self._calibrate_offset_reference(gcmd)
                 self._offset_batch_active = True
                 for tool in range(4):
@@ -2633,11 +2678,15 @@ class Creator5Toolchanger:
                     self._run('C5_TOOL_OFFSET_CALIBRATE T=%d Z=1 SAVE=0 '
                               'BUILDPLATE_REMOVED=1' % tool)
                     self._run('AFC_UNSELECT_TOOL')
+                    self._offset_head_off(tool)
                 if save:
                     self.cmd_save_offsets_json(gcmd)
             finally:
                 self._offset_batch_active = False
                 self._stock_pin_approach_z = None
+                # Done, or failed: every heater off.
+                if self._offset_heating():
+                    self._run('TURN_OFF_HEATERS')
 
     def cmd_check_load_tool(self, gcmd):
         _, _, attached = self._preflight(gcmd, axes='')
@@ -2677,35 +2726,46 @@ class Creator5Toolchanger:
             finally:
                 # Also clear a failed edge scan before reporting its error.
                 self._lift_after_offset_calibration(gcmd)
-        with self._calibration_transaction():
-            single = not self._offset_batch_active
+        single = not self._offset_batch_active
+        heating = single and self._offset_heating()
+        try:
+            with self._calibration_transaction():
+                if single:
+                    _, _, attached = self._preflight(gcmd)
+                    stats = self.printer.lookup_object('print_stats', None)
+                    if stats is not None and stats.get_status(
+                            self.printer.get_reactor().monotonic()).get('state') in (
+                                'printing', 'paused'):
+                        raise gcmd.error('Finish or cancel the print before calibration')
+                    if heating:
+                        self._offset_heat([tool])
+                try:
+                    if single:
+                        self._dock_for_offset_reference(gcmd, attached)
+                        self._calibrate_offset_reference(gcmd, levelboard=levelboard)
+                        heater = 'extruder' if tool == 0 else 'extruder%d' % tool
+                        self._run('AFC_SELECT_TOOL TOOL=%s' % heater)
+                    _, _, attached = self._preflight(gcmd)
+                    if attached != tool:
+                        raise gcmd.error('Attach T%d before offset calibration' % tool)
+                    self._offset_wait_hotend(tool)
+                    self._with_motion(gcmd, calibrate)
+                finally:
+                    if single:
+                        self._stock_pin_approach_z = None
+            if gcmd.get_int('SAVE', 0, minval=0, maxval=1) and single:
+                # As for all four tools: extruder.json is the saved set, loaded at
+                # startup. Staging t%d_measure_* for SAVE_CONFIG would clash with
+                # printer.creator5.cfg, which sets them, and fail every SAVE_CONFIG
+                self.cmd_save_offsets_json(gcmd)
             if single:
-                _, _, attached = self._preflight(gcmd)
-                stats = self.printer.lookup_object('print_stats', None)
-                if stats is not None and stats.get_status(
-                        self.printer.get_reactor().monotonic()).get('state') in (
-                            'printing', 'paused'):
-                    raise gcmd.error('Finish or cancel the print before calibration')
-                self._dock_for_offset_reference(gcmd, attached)
-            try:
-                if single:
-                    self._calibrate_offset_reference(gcmd, levelboard=levelboard)
-                    heater = 'extruder' if tool == 0 else 'extruder%d' % tool
-                    self._run('AFC_SELECT_TOOL TOOL=%s' % heater)
-                _, _, attached = self._preflight(gcmd)
-                if attached != tool:
-                    raise gcmd.error('Attach T%d before offset calibration' % tool)
-                self._with_motion(gcmd, calibrate)
-            finally:
-                if single:
-                    self._stock_pin_approach_z = None
-        if gcmd.get_int('SAVE', 0, minval=0, maxval=1) and single:
-            # As for all four tools: extruder.json is the saved set, loaded at
-            # startup. Staging t%d_measure_* for SAVE_CONFIG would clash with
-            # printer.creator5.cfg, which sets them, and fail every SAVE_CONFIG
-            self.cmd_save_offsets_json(gcmd)
-        if single:
-            self._dock(gcmd, tool)
+                self._dock(gcmd, tool)
+                if heating:
+                    self._offset_head_off(tool)
+        finally:
+            # Done, or failed: every heater off.
+            if heating:
+                self._run('TURN_OFF_HEATERS')
 
     def cmd_calibrate_attached(self, gcmd):
         if not gcmd.get_int('BUILDPLATE_REMOVED', 0, minval=0, maxval=1):

@@ -114,6 +114,9 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board.lower_bed_z = 254.
         self.board.offset_calibration_lift = 3.
         self.board.offset_calibration_lift_speed = 10.
+        # Heating for offset calibration has its own tests below.
+        self.board.offset_calibration_hotend_temp = 0.
+        self.board.offset_calibration_bed_temp = 0.
         self.board.safe_z = 10.
         self.board.purge_x = 276.5
         self.board.purge_y = 257.
@@ -2285,6 +2288,104 @@ class Creator5OffsetTests(unittest.TestCase):
             self.board._run.call_args_list.index(
                 mock.call('C5_LEVELBOARD_REFERENCE_CALIBRATE SAVE=0 '
                           'BUILDPLATE_REMOVED=1')))
+
+    def offset_heaters(self, steps, names):
+        heaters = mock.Mock()
+        objects = {name: mock.Mock() for name in names}
+        by_id = {id(heater): name for name, heater in objects.items()}
+        heaters.lookup_heater.side_effect = lambda name: objects[name]
+        heaters.set_temperature.side_effect = lambda heater, temp: (
+            steps.append(('set', by_id[id(heater)], temp)))
+        status = mock.Mock(**{'get_status.return_value': {
+            'homing_origin': (.1, .2, .3, 0.), 'state': 'standby'}})
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, *default: heaters if name == 'heaters' else status)
+
+    def test_single_offset_heats_then_head_off_after_dock_then_all_off(self):
+        self.single_offset_setup()
+        del self.board._calibrate_offset_reference
+        self.board.offset_calibration_hotend_temp = 120.
+        self.board.offset_calibration_bed_temp = 50.
+        steps = []
+        self.offset_heaters(steps, ['heater_bed', 'extruder1'])
+        self.board._run = steps.append
+        self.board._dock = lambda gcmd, tool: steps.append(('dock', tool))
+        self.board._check_plate_removed = lambda gcmd: (
+            steps.append('plate') or 1.)
+        self.board._calibrate_tool_z = lambda gcmd, tool: (
+            steps.append('z') or 1.3)
+
+        self.board.cmd_offset_calibrate(GCmd(
+            BUILDPLATE_REMOVED=1, T=1, Z=1, SAVE=0, LEVELBOARD=0))
+
+        self.assertEqual(steps, [
+            ('set', 'heater_bed', 50.), ('set', 'extruder1', 120.),
+            'TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=48', 'plate',
+            'AFC_SELECT_TOOL TOOL=extruder1',
+            'TEMPERATURE_WAIT SENSOR=extruder1 MINIMUM=118',
+            'SET_GCODE_OFFSET X=0 Y=0 MOVE=0', 'z',
+            ('dock', 1), ('set', 'extruder1', 0.), 'TURN_OFF_HEATERS'])
+
+    def test_single_offset_failure_still_turns_heaters_off(self):
+        self.single_offset_setup()
+        self.board.offset_calibration_hotend_temp = 120.
+        self.board.offset_calibration_bed_temp = 50.
+        steps = []
+        self.offset_heaters(steps, ['heater_bed', 'extruder1'])
+        self.board._run = steps.append
+        self.board._calibrate_tool_z = mock.Mock(
+            side_effect=RuntimeError('probe failed'))
+        with self.assertRaisesRegex(RuntimeError, 'probe failed'):
+            self.board.cmd_offset_calibrate(GCmd(
+                BUILDPLATE_REMOVED=1, T=1, Z=1, SAVE=0))
+        self.assertEqual(steps[-1], 'TURN_OFF_HEATERS')
+
+    def test_all_offsets_head_off_after_each_then_all_off(self):
+        self.board.offset_calibration_hotend_temp = 120.
+        self.board.offset_calibration_bed_temp = 50.
+        self.board._with_motion = lambda gcmd, operation: operation()
+        self.board._check_plate_removed = mock.Mock(return_value=0.)
+        self.board._preflight = mock.Mock(return_value=([], [], None))
+        self.board.configfile = mock.Mock()
+        self.board.cmd_save_offsets_json = mock.Mock()
+        tools = ('extruder', 'extruder1', 'extruder2', 'extruder3')
+        steps = []
+        self.offset_heaters(steps, ('heater_bed',) + tools)
+        self.board._run = steps.append
+        self.board.cmd_calibrate_all_offsets(GCmd(
+            BUILDPLATE_REMOVED=1, SAVE=1))
+        self.assertEqual(steps[:6], [('set', 'heater_bed', 50.)] + [
+            ('set', name, 120.) for name in tools] + [
+            'TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=48'])
+        for tool, name in enumerate(tools):
+            calibrate = steps.index(
+                'C5_TOOL_OFFSET_CALIBRATE T=%d Z=1 SAVE=0 '
+                'BUILDPLATE_REMOVED=1' % tool)
+            self.assertEqual(steps[calibrate + 1:calibrate + 3], [
+                'AFC_UNSELECT_TOOL', ('set', name, 0.)])
+        self.assertEqual(steps[-1], 'TURN_OFF_HEATERS')
+
+    def test_all_offsets_failure_still_turns_heaters_off(self):
+        self.board.offset_calibration_hotend_temp = 120.
+        self.board.offset_calibration_bed_temp = 50.
+        self.board._with_motion = lambda gcmd, operation: operation()
+        self.board._check_plate_removed = mock.Mock(return_value=0.)
+        self.board._preflight = mock.Mock(return_value=([], [], None))
+        self.board.configfile = mock.Mock()
+        steps = []
+        self.offset_heaters(steps, ('heater_bed', 'extruder', 'extruder1',
+                                    'extruder2', 'extruder3'))
+        def run(command):
+            steps.append(command)
+            if command.startswith('C5_TOOL_OFFSET_CALIBRATE T=1 '):
+                raise RuntimeError('T1 failed')
+        self.board._run = run
+        with self.assertRaisesRegex(RuntimeError, 'T1 failed'):
+            self.board.cmd_calibrate_all_offsets(GCmd(
+                BUILDPLATE_REMOVED=1, SAVE=0))
+        self.assertIn('TURN_OFF_HEATERS', steps)
+        self.assertNotIn('C5_TOOL_OFFSET_CALIBRATE T=2 Z=1 SAVE=0 '
+                         'BUILDPLATE_REMOVED=1', steps)
 
     def test_stock_pin_uses_three_repeatable_probe_samples(self):
         probe = mock.Mock(sample_retract_dist=2.)
