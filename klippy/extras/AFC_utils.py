@@ -53,7 +53,8 @@ def natural_sort_key(value: str) -> list[Union[int, str]]:
 
 def add_filament_switch(switch_name: str, switch_pin: str, printer: Printer,
                         show_sensor: bool=True, runout_callback: Optional[Callable[..., Any]] = None,
-                        enable_runout: bool=False, debounce_delay: float=0.
+                        enable_runout: bool=False, debounce_delay: float=0.,
+                        runout_distance: float=0.
                         ) -> tuple[SwitchSensor, DebounceButton]:
     """
     Helper function to register pins as filament switch sensor so it will show up in web guis
@@ -82,6 +83,7 @@ def add_filament_switch(switch_name: str, switch_pin: str, printer: Printer,
     filament_switch_config.set( new_switch_name, 'switch_pin', switch_pin)
     filament_switch_config.set( new_switch_name, 'pause_on_runout', 'False')
     filament_switch_config.set( new_switch_name, 'debounce_delay', str(0.0))
+    filament_switch_config.set( new_switch_name, 'runout_distance', str(runout_distance))
 
     # Following needs to be added for Snapmaker U1 klipper version, does not hurt to always
     # have here for non U1 klipper versions.
@@ -109,7 +111,12 @@ def add_filament_switch(switch_name: str, switch_pin: str, printer: Printer,
         #fila.runout_helper.event_delay = 0.0                # Setting event delay to zero or total delay will be event_delay + debounce_delay
         fila.runout_helper.insert_gcode = None
         fila.runout_helper.runout_gcode = 1
-        fila.runout_helper._runout_event_handler = runout_callback # Overriding filament event handler with AFC handler
+        if runout_distance > 0:
+            # Keep Kalico's distance timer; dispatch to AFC only after the
+            # configured amount of filament has passed the extruder.
+            fila.runout_helper._execute_runout = runout_callback
+        else:
+            fila.runout_helper._runout_event_handler = runout_callback
 
     return fila, debounce_button
 
