@@ -13,6 +13,11 @@
 // it made single control updates take up to ~140 us instead of ~5 us
 #define C5_FAST __attribute__((section(".ramfunc.c5")))
 
+// PWM and control period in 300 MHz motor timer ticks (20 kHz)
+#define C5_PWM_TICKS 15000u
+#define C5_CONTROL_PERIOD ((float)C5_PWM_TICKS / 300000000.0f)
+#define C5_CONTROL_HZ (300000000.0f / (float)C5_PWM_TICKS)
+
 struct c5_mclib_pi {
     float kp, ki;
     float integral_min, integral_max;

@@ -376,7 +376,7 @@ observer_update(struct c5_mclib_motor *m, float ia, float ib)
         difference += ANGLE_TAU_CORRECTION;
     o->raw_angle = raw;
     o->previous_raw_angle = raw;
-    o->instantaneous_speed = difference * 20000.0f;
+    o->instantaneous_speed = difference * C5_CONTROL_HZ;
     o->filtered_speed += 0.1f * (o->instantaneous_speed - o->filtered_speed);
     o->scaled_speed = o->filtered_speed * 0x1.8723a0p-3f;
     o->compensation = atan_like(o->filtered_speed,
@@ -430,7 +430,7 @@ c5_mclib_init(struct c5_mclib_motor *m, uint8_t axis)
     }
     m->phase_increment = (uint16_t)arm_lsl(1u, 14u - m->exponent);
     m->stop_timeout = arm_lsl(8333333u, 8u - m->exponent);
-    pi_init(&m->outer_pi, 0.005f, 0x1.a36e2ep-15f, 1.0f, 1.0f);
+    pi_init(&m->outer_pi, 0.005f, C5_CONTROL_PERIOD, 1.0f, 1.0f);
     pi_reset(&m->d_pi);
     pi_reset(&m->q_pi);
     pi_reset(&m->outer_pi);
@@ -453,10 +453,10 @@ c5_mclib_configure(struct c5_mclib_motor *m,
     float proportional = inductance * 0x1.88b2fap+12f;
     float ratio = resistance / inductance;
     float integral = proportional * ratio;
-    integral = integral * 0x1.a36e2ep-15f;
-    float observer_factor = -0x1.a36e2ep-15f / inductance;
+    integral = integral * C5_CONTROL_PERIOD;
+    float observer_factor = -C5_CONTROL_PERIOD / inductance;
     float observer_a = __builtin_fmaf(observer_factor, resistance, 1.0f);
-    float observer_b = 0x1.a36e2ep-15f / inductance;
+    float observer_b = C5_CONTROL_PERIOD / inductance;
 
     m->resistance = resistance;
     m->inductance = inductance;
@@ -706,7 +706,7 @@ c5_mclib_disable(struct c5_mclib_motor *m)
 #define EMF_LEARN_GATE_SQUARED (0.6f * 0.6f)
 #define EMF_WARMUP 2000u
 #define SLIP_RATE_MARGIN 3.0f
-#define CONTROL_PERIOD 5e-5f
+#define CONTROL_PERIOD C5_CONTROL_PERIOD
 
 C5_FAST void
 c5_mclib_slip_mode(struct c5_mclib_motor *m, uint8_t mode)
@@ -1265,9 +1265,10 @@ pwm_phase(float voltage, uint32_t *compare, uint8_t *negative)
     float magnitude = *negative ? -normalized : normalized;
     float primary = magnitude > MIN_DUTY ? magnitude : MIN_DUTY;
     float auxiliary = magnitude >= MIN_DUTY ? 0.0f : MIN_DUTY - magnitude;
-    uint32_t a = trunc_u32((1.0f + primary) * 7500.0f);
-    uint32_t b = trunc_u32((1.0f - primary) * 7500.0f);
-    uint32_t d = trunc_u32(__builtin_fmaf(auxiliary, 15000.0f, (float)a));
+    uint32_t a = trunc_u32((1.0f + primary) * (0.5f * (float)C5_PWM_TICKS));
+    uint32_t b = trunc_u32((1.0f - primary) * (0.5f * (float)C5_PWM_TICKS));
+    uint32_t d = trunc_u32(__builtin_fmaf(auxiliary, (float)C5_PWM_TICKS,
+                                          (float)a));
     if (!*negative) {
         compare[0] = a;
         compare[1] = d;
@@ -1364,7 +1365,7 @@ c5_mclib_take_health(struct c5_mclib_motor *m, struct c5_mclib_health *out)
     m->health.tracked = 0u;
 }
 
-// One control period in motor ticks (20 kHz)
+// One control period in motor ticks
 #define CONTROL_TICKS ((uint32_t)(MOTOR_TIME_HZ * CONTROL_PERIOD + 0.5f))
 
 C5_FAST void

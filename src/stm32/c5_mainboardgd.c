@@ -13,15 +13,20 @@
 #include "internal.h" // enable_pclock
 #include "sched.h" // DECL_INIT
 
-// Stock sets PRIGROUP 5 and gives the motor IRQs group priority 1 while
-// SysTick sits in group 0, so step events preempt the 20 kHz control loop
-// and are timestamped on time. Klipper leaves PRIGROUP at 0, so reproduce
-// that order with a value numerically above SysTick (2). A step held off
-// by a running control sample corrupts the step period the X/Y fast-mode
-// switch uses, which slips the motors on fast travel. Serial (0) still
-// preempts, so a shutdown raised here is transmitted.
-#define MOTOR_IRQ_PRIORITY 3
-#define TIMER_CAR_20KHZ 14999U
+// The control loop runs above SysTick (2), so a step event can't land in the
+// middle of a control update and leave it half on the old step (elapsed
+// time, period) and half on the new one (phase). At 40.4 mm rotation
+// distance and 16 microsteps a step is 101/8000 mm, so at any speed in
+// 2.5 mm/s steps the steps line up with the 50 us control period the same
+// way every 101 periods: a split update repeats at 198 Hz, an audible tone.
+// Steps are timed from their scheduled clock (c5_mainboardgd_step_clock),
+// so holding one off until the update ends doesn't change its period.
+// Serial (0) still preempts, so a shutdown raised here is transmitted.
+#define MOTOR_IRQ_PRIORITY 1
+#define TIMER_CAR_PWM (C5_PWM_TICKS - 1U)
+// The four PWM timers start a quarter period apart (TIMER2), each current
+// sample 120 ticks after its timer's start (TIMER4)
+#define PWM_QUARTER(k) (1000U + ((k) * C5_PWM_TICKS + 2U) / 4U)
 
 struct c5_adc_sequence {
     uint32_t adc_base;
@@ -130,7 +135,7 @@ control_output_valid(const struct c5_mclib_output *out)
         return 0;
     uint_fast8_t i;
     for (i = 0; i < 8; i++)
-        if (out->compare[i] > TIMER_CAR_20KHZ)
+        if (out->compare[i] > TIMER_CAR_PWM)
             return 0;
     return 1;
 }
@@ -218,7 +223,7 @@ setup_pwm_timer(uint32_t base)
     enable_pclock(base);
     TIMER_CTL0(base) &= ~(TIMER_CTL0_DIR | TIMER_CTL0_CAM | TIMER_CTL0_CKDIV);
     TIMER_PSC(base) = 0;
-    TIMER_CAR(base) = TIMER_CAR_20KHZ;
+    TIMER_CAR(base) = TIMER_CAR_PWM;
     TIMER_SWEVG(base) = TIMER_SWEVG_UPG;
 
     uint32_t ch01_mask = TIMER_CHCTL0_CH0MS | TIMER_CHCTL0_CH0COMSEN
@@ -292,7 +297,7 @@ setup_trigger_timer(uint32_t base, const uint16_t compare[4])
     enable_pclock(base);
     TIMER_CTL0(base) &= ~(TIMER_CTL0_DIR | TIMER_CTL0_CAM | TIMER_CTL0_CKDIV);
     TIMER_PSC(base) = 0;
-    TIMER_CAR(base) = TIMER_CAR_20KHZ;
+    TIMER_CAR(base) = TIMER_CAR_PWM;
 
     uint32_t ch01_mask = TIMER_CHCTL0_CH0MS | TIMER_CHCTL0_CH0COMSEN
                          | TIMER_CHCTL0_CH0COMCTL
@@ -497,8 +502,11 @@ c5_mainboardgd_hardware_init(void)
     setup_pwm_timer(TIMER7);
     setup_pwm_timer(TIMER1);
 
-    static const uint16_t timer2_compare[4] = { 1000, 4750, 8500, 12250 };
-    static const uint16_t timer4_compare[4] = { 1120, 4870, 8620, 12370 };
+    static const uint16_t timer2_compare[4] = {
+        PWM_QUARTER(0), PWM_QUARTER(1), PWM_QUARTER(2), PWM_QUARTER(3) };
+    static const uint16_t timer4_compare[4] = {
+        PWM_QUARTER(0) + 120U, PWM_QUARTER(1) + 120U,
+        PWM_QUARTER(2) + 120U, PWM_QUARTER(3) + 120U };
     setup_trigger_timer(TIMER2, timer2_compare);
     setup_trigger_timer(TIMER4, timer4_compare);
     setup_timer_routing();
