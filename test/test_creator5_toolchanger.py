@@ -2354,15 +2354,27 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._run = steps.append
         self.board.cmd_calibrate_all_offsets(GCmd(
             BUILDPLATE_REMOVED=1, SAVE=1))
-        self.assertEqual(steps[:6], [('set', 'heater_bed', 50.)] + [
-            ('set', name, 120.) for name in tools] + [
+        # bed and the first two heads, then the bed settles before the reference
+        self.assertEqual(steps[:4], [
+            ('set', 'heater_bed', 50.), ('set', 'extruder', 120.),
+            ('set', 'extruder1', 120.),
             'TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=48'])
+        # each finished head goes off at once and hands over to the head two on
         for tool, name in enumerate(tools):
             calibrate = steps.index(
                 'C5_TOOL_OFFSET_CALIBRATE T=%d Z=1 SAVE=0 '
                 'BUILDPLATE_REMOVED=1' % tool)
-            self.assertEqual(steps[calibrate + 1:calibrate + 3], [
-                'AFC_UNSELECT_TOOL', ('set', name, 0.)])
+            after = ['AFC_UNSELECT_TOOL', ('set', name, 0.)]
+            if tool < 2:
+                after.append(('set', tools[tool + 2], 120.))
+            self.assertEqual(steps[calibrate + 1:calibrate + 1 + len(after)],
+                             after)
+        # the shared 24 V supply never feeds more than two hotends
+        on = set()
+        for step in steps:
+            if isinstance(step, tuple) and step[1] in tools:
+                (on.add if step[2] > 0. else on.discard)(step[1])
+                self.assertLessEqual(len(on), 2, steps)
         self.assertEqual(steps[-1], 'TURN_OFF_HEATERS')
 
     def test_all_offsets_failure_still_turns_heaters_off(self):

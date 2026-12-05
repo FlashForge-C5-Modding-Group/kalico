@@ -2605,12 +2605,16 @@ class Creator5Toolchanger:
         return (self.offset_calibration_hotend_temp > 0.
                 or self.offset_calibration_bed_temp > 0.)
 
-    def _offset_heat(self, tools):
-        """Start the offset calibration temperatures (bed and the given
-        tools' hotends) without waiting."""
+    # The hotends share the 24 V supply (the bed is on AC): four at full power
+    # at once brown it out and the printer resets. Never more than two.
+    OFFSET_HEAT_MAX_HOTENDS = 2
+
+    def _offset_heat(self, tools, bed=True):
+        """Start the offset calibration temperatures (the bed, unless told
+        otherwise, and the given tools' hotends) without waiting."""
         heaters = self.printer.lookup_object('heaters')
         wanted = []
-        if self.offset_calibration_bed_temp > 0.:
+        if bed and self.offset_calibration_bed_temp > 0.:
             wanted.append(('heater_bed', self.offset_calibration_bed_temp))
         if self.offset_calibration_hotend_temp > 0.:
             wanted += [('extruder' if t == 0 else 'extruder%d' % t,
@@ -2665,9 +2669,12 @@ class Creator5Toolchanger:
         # authoritative set loaded at startup, and a later failure must leave
         # neither a partial runtime set nor partial pending config values.
         with self._calibration_transaction():
-            # All four hotends and the bed heat while the reference runs.
+            # The bed and the first two hotends heat while the reference runs;
+            # each head that finishes hands its place to the next one, so one
+            # head preheats while another is measured.
+            ahead = self.OFFSET_HEAT_MAX_HOTENDS
             if self._offset_heating():
-                self._offset_heat(range(4))
+                self._offset_heat(range(ahead))
             try:
                 self._dock_for_offset_reference(gcmd, attached)
                 self._calibrate_offset_reference(gcmd)
@@ -2679,6 +2686,8 @@ class Creator5Toolchanger:
                               'BUILDPLATE_REMOVED=1' % tool)
                     self._run('AFC_UNSELECT_TOOL')
                     self._offset_head_off(tool)
+                    if tool + ahead < 4 and self._offset_heating():
+                        self._offset_heat([tool + ahead], bed=False)
                 if save:
                     self.cmd_save_offsets_json(gcmd)
             finally:
