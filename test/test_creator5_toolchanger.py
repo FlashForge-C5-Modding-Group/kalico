@@ -166,16 +166,37 @@ class Creator5OffsetTests(unittest.TestCase):
 
     def test_leaving_the_bucket_goes_straight_out_along_x_first(self):
         self.board._move = mock.Mock()
+        self.board._run = mock.Mock()
         toolhead = self.board.printer.lookup_object.return_value
         toolhead.get_position.return_value = [277.5, 257., 10., 0.]
-        self.board._leave_bucket()
-        self.board._move.assert_called_once_with(x=272.5, feed=3000)
+        self.assertTrue(self.board._leave_bucket())
+        # The way in reversed: along X, then the approach point in G-code
+        # coordinates, with the caller's G90/G91 kept
+        self.assertEqual(self.board._move.call_args_list, [
+            mock.call(x=272.5, feed=3000),
+            mock.call(x=250., y=250., feed=6000, machine=False)])
+        self.assertEqual(self.board._run.call_args_list, [
+            mock.call('SAVE_GCODE_STATE NAME=C5_LEAVE_PURGE_BUCKET'),
+            mock.call('G90'),
+            mock.call('RESTORE_GCODE_STATE NAME=C5_LEAVE_PURGE_BUCKET')])
         self.board._move.reset_mock()
+        self.board._run.reset_mock()
         # beside a dock, or anywhere else, it stays put
         for position in ([298., 207., 10., 0.], [150., 257., 10., 0.]):
             toolhead.get_position.return_value = position
-            self.board._leave_bucket()
+            self.assertFalse(self.board._leave_bucket())
         self.board._move.assert_not_called()
+        self.board._run.assert_not_called()
+
+    def test_leaving_the_bucket_with_no_exit_x_still_takes_the_approach(self):
+        self.board._move = mock.Mock()
+        self.board._run = mock.Mock()
+        self.board.purge_exit_x = 0.
+        toolhead = self.board.printer.lookup_object.return_value
+        toolhead.get_position.return_value = [276.5, 257., 10., 0.]
+        self.assertTrue(self.board._leave_bucket(feed=18000))
+        self.board._move.assert_called_once_with(
+            x=250., y=250., feed=18000, machine=False)
 
     def test_dock_keeps_a_unit_fed_lane_loaded(self):
         afc = self._afc_tool_fixture('extruder0')
@@ -2658,14 +2679,30 @@ class Creator5PausedPurgeTests(unittest.TestCase):
         board.cmd_purge(GCmd(LENGTH=20.))
         self.assertEqual(self._moves()[:3], self.SLOW_TO_BUCKET)
 
-    def test_paused_leave_purge_bucket_only_steps_out_along_x(self):
-        # RESUME leaves with notower's exit: straight out along X, no Z
+    def test_paused_leave_purge_bucket_steps_out_then_to_the_approach(self):
+        # RESUME and notower leave the same way: straight out along X, then
+        # the approach point, no Z
         board = self._fixture('paused')
         toolhead = board.printer.lookup_object('toolhead')
         board.cmd_leave_purge_bucket(GCmd())
         toolhead.manual_move.assert_called_once_with([271.5, None, None], 50.)
-        self.assertEqual(self._moves(), [])
+        self.assertEqual(self._moves(), ['G1 X250.0000 Y250.0000 F6000'])
         board._raise_z.assert_not_called()
+
+    def test_leave_purge_bucket_speed_sets_the_approach_leg(self):
+        board = self._fixture('printing')
+        toolhead = board.printer.lookup_object('toolhead')
+        board.cmd_leave_purge_bucket(GCmd(SPEED=300.))
+        # The leg along X stays slow; SPEED is mm/s
+        toolhead.manual_move.assert_called_once_with([271.5, None, None], 50.)
+        self.assertEqual(self._moves(), ['G1 X250.0000 Y250.0000 F18000'])
+
+    def test_leave_purge_bucket_away_from_the_bucket_stays_put(self):
+        board = self._fixture('printing', position=(120., 80., 1.4))
+        toolhead = board.printer.lookup_object('toolhead')
+        board.cmd_leave_purge_bucket(GCmd(SPEED=300.))
+        toolhead.manual_move.assert_not_called()
+        self.assertEqual(board._run.call_args_list, [])
 
     def test_status_exposes_the_purge_spot_for_macros(self):
         self.board.attached_tool_from_pins = lambda: 1
@@ -3164,7 +3201,9 @@ class Creator5PurgeWipeMotionTests(unittest.TestCase):
             'SAVE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE', 'G90',
             'G1 X250.0000 F6000', 'G1 Y250.0000 F6000',
             'G1 X276.5000 Y257.0000 F3000'] + slow + [
+            'SAVE_GCODE_STATE NAME=C5_LEAVE_PURGE_BUCKET', 'G90',
             'G1 X250.0000 Y250.0000 F6000',
+            'RESTORE_GCODE_STATE NAME=C5_LEAVE_PURGE_BUCKET',
             'RESTORE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE'])
         self.assertEqual(board._raise_z.call_count, 3)
         self.assertEqual(command.messages,

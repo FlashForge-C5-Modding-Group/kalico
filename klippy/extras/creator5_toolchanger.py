@@ -1387,22 +1387,41 @@ class Creator5Toolchanger:
         self._move(x=self.purge_x, y=self.purge_y,
                    feed=feed or 3000, machine=False)
 
-    def _leave_bucket(self):
+    # The one way out of the bucket, the trip in reversed: purge_exit_x
+    # straight along -X, then prep_approach_x/y (G-code coordinates, like
+    # the way in). Whatever runs next starts from the approach point, never
+    # from the corner beside the docked tools. feed: the approach leg only.
+    # Returns whether it left, so a caller that wants the approach point
+    # anyway only goes there when the head wasn't in the bucket.
+    def _leave_bucket(self, feed=None):
         # Only from the bucket corner, outboard of both approach coordinates;
         # anywhere else this does nothing.
         toolhead = self.printer.lookup_object('toolhead')
         x, y = toolhead.get_position()[:2]
-        if (self.purge_exit_x > 0. and x > self.prep_approach_x + .001
+        if not (x > self.prep_approach_x + .001
                 and y > self.prep_approach_y + .001):
+            return False
+        if self.purge_exit_x > 0.:
             self._move(x=x - self.purge_exit_x, feed=3000)
+        # The caller's G91/G90 stays as it was
+        self._run('SAVE_GCODE_STATE NAME=C5_LEAVE_PURGE_BUCKET')
+        try:
+            self._run('G90')
+            self._move(x=self.prep_approach_x, y=self.prep_approach_y,
+                       feed=feed or 6000, machine=False)
+        finally:
+            self._run('RESTORE_GCODE_STATE NAME=C5_LEAVE_PURGE_BUCKET')
+        return True
 
     def cmd_leave_purge_bucket(self, gcmd):
         # Runs mid-print after a notower purge: no door or sensor checks.
+        # SPEED (mm/s): the approach leg, like C5_MOVE_TO_PURGE_BUCKET's
+        speed = gcmd.get_float('SPEED', None, above=0.)
         toolhead = self.printer.lookup_object('toolhead')
         homed = toolhead.get_status(
             self.printer.get_reactor().monotonic()).get('homed_axes', '')
         if 'x' in homed and 'y' in homed:
-            self._leave_bucket()
+            self._leave_bucket(speed * 60. if speed else None)
 
     def _at_purge_spot(self):
         # G-code position, the same coordinates the bucket moves use
@@ -1715,9 +1734,9 @@ class Creator5Toolchanger:
                 self._purge_wipe(PURGE_WIPE_TRACE_SPEED, fan=False)
                 self._raise_z()
                 # Out of the bucket like any other purge
-                self._leave_bucket()
-                self._move(x=self.prep_approach_x, y=self.prep_approach_y,
-                           feed=6000, machine=False)
+                if not self._leave_bucket():
+                    self._move(x=self.prep_approach_x, y=self.prep_approach_y,
+                               feed=6000, machine=False)
             finally:
                 self._run('RESTORE_GCODE_STATE NAME=C5_PURGE_WIPE_TRACE')
         gcmd.respond_info('Tracing the wipe path slowly, no purge')
@@ -3577,9 +3596,9 @@ class Creator5Toolchanger:
         try:
             self._run('G90')
             self._raise_z()
-            self._leave_bucket()
-            self._move(x=self.prep_approach_x,
-                       y=self.prep_approach_y, feed=6000, machine=False)
+            if not self._leave_bucket():
+                self._move(x=self.prep_approach_x,
+                           y=self.prep_approach_y, feed=6000, machine=False)
             self._move(y=self.cooldown_y, feed=6000, machine=False)
             self._move(x=self.cooldown_x, feed=3000, machine=False)
             # Lower only at the wiper, never while crossing the bed or docks.
