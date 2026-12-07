@@ -427,6 +427,8 @@ class GCodeDispatch:
         self._interrupt_token = InterruptToken(
             printer.get_reactor(), printer.is_shutdown
         )
+        # The waiting CANCEL_PRINT's context while it stops a print start
+        self._cancel_context = None
         # Register commands needed before config file is loaded
         handlers = [
             "M110",
@@ -610,6 +612,13 @@ class GCodeDispatch:
                         and not context.owns_mutex()
                     ):
                         context.acquire_mutex()
+                    if self._cancel_context is context:
+                        self._cancel_context = None
+                    elif (
+                        self._cancel_context is not None
+                        and cmd not in self.gcode_lockfree
+                    ):
+                        raise self.error("Print cancelled")
                     scope = GCodeContextScope(
                         context, self.get_interrupt_token()
                     )
@@ -659,11 +668,26 @@ class GCodeDispatch:
         )
 
     def run_script(self, script):
+        context = GCodeContextRoot(self.mutex)
+        self._stop_print_start(script, context)
         self._process_commands(
-            script.split("\n"),
-            ack_callback=None,
-            context=GCodeContextRoot(self.mutex),
+            script.split("\n"), ack_callback=None, context=context
         )
+
+    def _stop_print_start(self, script, context):
+        """A CANCEL_PRINT would wait for the whole print start sequence
+        (heating, purging) to finish: stop it at its current wait or next
+        command, so the cancel runs now."""
+        if (
+            script.strip().upper().split(None, 1)[:1] != ["CANCEL_PRINT"]
+            or not self.mutex.test()
+        ):
+            return
+        sdcard = self.printer.lookup_object("virtual_sdcard", None)
+        if sdcard is None or not getattr(sdcard, "_in_worker_script", False):
+            return
+        self._cancel_context = context
+        self.interrupt(WaitInterruption("Print cancelled"))
 
     def run_interactive_script(self, script, ack_callback=None):
         """Run until the script returns or first releases its G-code lock."""
