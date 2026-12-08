@@ -42,11 +42,59 @@ def load_method(filename, class_name, method_name, symbols=None):
 
 
 class Creator5AfcSensorTest(unittest.TestCase):
+    def test_runout_alert_reports_estimated_tail(self):
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'handle_start_runout')
+        source = mock.Mock()
+        source.creator5_tool_index = 2
+        source.runout_distance = 592.
+        source.runout_remaining_length = 130.
+        source.fila_tool_start.runout_helper.filament_present = False
+        source.fila_tool_start.runout_helper.event_delay = 3.
+        source.reactor.monotonic.return_value = 10.
+        callback(source, 10.)
+        source.logger.info.assert_called_once_with(
+            'T2 filament runout alert: 592 mm extruded after the sensor '
+            'cleared; estimated 130 mm of filament will remain after runout '
+            'retraction.')
+        source._handle_toolhead_sensor_runout.assert_called_once_with(
+            False, 'tool_start')
+
+    def test_distance_uses_the_sensor_tools_extruder_across_tool_changes(self):
+        position = load_method('AFC_extruder.py', 'AFCExtruder',
+                               '_creator5_sensor_extruder_pos')
+        source = mock.Mock()
+        source.printer.lookup_object.return_value.estimated_print_time.return_value = 12.5
+        source.toolhead_extruder.find_past_position.return_value = 350.
+
+        self.assertEqual(position(source, 10.), 350.)
+        source.printer.lookup_object.assert_called_once_with('mcu')
+        source.toolhead_extruder.find_past_position.assert_called_once_with(12.5)
+        source.printer.lookup_object.return_value.get_extruder.assert_not_called()
+
+    def test_refill_cancels_pending_creator5_distance_alert(self):
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               '_creator5_pause_after_distance',
+                               {'RunoutHelper': mock.Mock()})
+        source = mock.Mock()
+        helper = source.fila_tool_start.runout_helper
+        helper.filament_present = True
+        helper.event_delay = 3.
+        source.reactor.NEVER = 9999.
+
+        self.assertEqual(callback(source, 10.), 9999.)
+
+        helper.reset_runout_distance_info.assert_called_once()
+        self.assertEqual(helper.min_event_systime, 13.)
+
     def test_infinite_spool_changes_to_selected_loaded_head(self):
         runout = load_method('AFC_lane.py', 'AFCLane',
                              '_perform_creator5_infinite_runout')
         source = mock.Mock(name='source')
         source.name = 'extruder'
+        source.material = None
+        source.color = ''
+        source.multi_color = []
         source.runout_lane = 'extruder2'
         source.extruder_obj.toolhead_extruder.get_heater.return_value.target_temp = 220
         source.extruder_obj.toolhead_extruder.get_heater.return_value.min_extrude_temp = 170
@@ -78,9 +126,15 @@ class Creator5AfcSensorTest(unittest.TestCase):
                              {'AFCLaneState': AFCLaneState})
         source = mock.Mock(name='source', runout_lane=runout_lane)
         source.name = 'extruder'
+        source.material = None
+        source.color = ''
+        source.multi_color = []
         source.extruder_obj.creator5_tool_index = 0
         backup = mock.Mock(name='backup')
         backup.name = 'extruder2'
+        backup.material = 'PLA'
+        backup.color = '#aabbcc'
+        backup.multi_color = []
         backup.extruder_obj.creator5_tool_index = 2
         backup.extruder_obj.tool_start_state = backup_loaded
         source.afc.lanes = {'extruder2': backup}
@@ -106,6 +160,24 @@ class Creator5AfcSensorTest(unittest.TestCase):
         runout(source)
         source.gcode.run_script.assert_called_once_with(
             'PAUSE REASON=runout\nC5_FILAMENT_RUNOUT TOOL=0')
+
+    def test_runout_selects_matching_loaded_tool(self):
+        runout, source, _ = self._runout_lane()
+        source.material, source.color = 'pla', '#AABBCC'
+        runout(source)
+        source.gcode.run_script.assert_called_once_with(
+            'C5_FILAMENT_RUNOUT TOOL=0 TO=2')
+
+    def test_manual_empty_backup_takes_priority_over_matching_tool(self):
+        runout, source, _ = self._runout_lane('extruder2', backup_loaded=False)
+        source.material, source.color = 'PLA', '#aabbcc'
+        other = mock.Mock()
+        other.name, other.material, other.color, other.multi_color = 'extruder3', 'PLA', '#aabbcc', []
+        other.extruder_obj.creator5_tool_index = 3
+        other.extruder_obj.tool_start_state = True
+        source.afc.lanes['extruder3'] = other
+        runout(source)
+        source.gcode.run_script.assert_called_once_with('PAUSE\nC5_FILAMENT_RUNOUT TOOL=0')
 
     def test_runout_with_empty_backup_asks(self):
         runout, source, calls = self._runout_lane('extruder2', backup_loaded=False)
