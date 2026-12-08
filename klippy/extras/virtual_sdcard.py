@@ -99,6 +99,15 @@ def creator5_start_command(header, footer=""):
         if index != tool and creator5_tool_value(temps, slots, index) > 0:
             command += " HOTEND%d=%g" % (
                 index, creator5_tool_value(temps, slots, index))
+    # After the first layer: what notower heats a tool to for its purge, so it
+    # doesn't purge at the hotter first-layer temperature and then cool back
+    # down over the print
+    print_temps = creator5_slot_list(r"nozzle_temperature", footer,
+                                     material_header)
+    for index in tools:
+        if creator5_tool_value(print_temps, slots, index) > 0:
+            command += " PRINT_TEMP%d=%g" % (
+                index, creator5_tool_value(print_temps, slots, index))
     idle = creator5_slot_list(r"idle_temperature", footer, material_header)
     for index in range(4):
         if creator5_tool_value(idle, slots, index) > 0:
