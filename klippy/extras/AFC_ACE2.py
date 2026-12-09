@@ -993,8 +993,8 @@ class ACE2Connection(ACEConnection):
         the replies are routed to the unit's caches by _on_hw_status_callback.
         ACE2 only (the V1 firmware has neither command).
         """
-        self.send_command_async("get_temp")
-        self.send_command_async("get_sensor_state")
+        self.send_command_async("get_temp", quiet=True)
+        self.send_command_async("get_sensor_state", quiet=True)
 
     def send_command(self, method: str, params: Optional[Dict[str, Any]] = None,
                      timeout: float = REQUEST_TIMEOUT) -> Any:
@@ -1068,7 +1068,8 @@ class ACE2Connection(ACEConnection):
             return result.get("result", result)
         return result
 
-    def send_command_async(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
+    def send_command_async(self, method: str, params: Optional[Dict[str, Any]] = None,
+                           quiet: bool = False) -> None:
         """
         Send a V2 request without waiting for a response (fire-and-forget).
 
@@ -1077,6 +1078,7 @@ class ACE2Connection(ACEConnection):
 
         :param method: V1 method name to send.
         :param params: Optional dict of method parameters.
+        :param quiet: True for a routine heartbeat poll, see `_maybe_log_rx`.
         """
         if (not self._connected
             or self._serial is None):
@@ -1086,7 +1088,14 @@ class ACE2Connection(ACEConnection):
         # an "unknown request".
         request_id = self._next_request_id & 0xFFFF
         self._next_request_id += 1
+        if len(self._async_ids) == self._async_ids.maxlen:
+            evicted_id = self._async_ids[0]
+            self._quiet_async_ids.discard(evicted_id)
+            self._quiet_request_methods.pop(evicted_id, None)
         self._async_ids.append(request_id)
+        if quiet:
+            self._quiet_async_ids.add(request_id)
+            self._quiet_request_methods[request_id] = method
         try:
             frame = encode_request(request_id, method, params or {})
         except Exception as e:
@@ -1099,7 +1108,7 @@ class ACE2Connection(ACEConnection):
             self._logger.debug(f"ACE2 async write failed: {e}")
             self.reconnect()      # disconnect signal, reconnect immediately
             return
-        if debug_enabled(self._logger):
+        if debug_enabled(self._logger) and (not quiet or self._debug):
             self._logger.debug(f"ACE2 TX (async): id={request_id} {method}")
 
     def _response_matches_pending(self, response_id: int, response: Any) -> bool:
@@ -1130,7 +1139,7 @@ class ACE2Connection(ACEConnection):
         self._read_buffer = bytes(buf)
         for response in responses:
             if debug_enabled(self._logger):
-                self._logger.debug(f"ACE2 RX: {response}")
+                self._maybe_log_rx(response, "ACE2")
             self._handle_response(response)
 
     def start_rollback_assist(self, slot_index: int, timeout: float = 2.0) -> Any:
@@ -1226,8 +1235,6 @@ class afcACE2(afcACE):
                 f"feed_check_length / {ACE2_ENCODER_SCALE:.4f}).")
             raise config.error(error_str)
         self._stuck_detection = config.getboolean("stuck_spool_detection", True)
-        # Slots running rollback assist for an unload (see _start_unload_assist).
-        self._rollback_assist_active: set[int] = set()
         # Staging: skip_factory_autostage turns the factory identify off on
         # every slot.  AFC then stages an insert itself, stage_initial_dist mm into the unit
         # plus dist_hub.
@@ -1362,53 +1369,10 @@ class afcACE2(afcACE):
                "the unit. Clear the snag, then resume. Run AFC_ACE_STUCK_SPOOL_DETECTION "
                "ENABLE=0 to disable this check.")
         try:
-            self.afc.error.AFC_error(msg, pause=True)
+            self.afc.error.AFC_error(msg, pause=True, gcmd="callback")
         except Exception:
             self.logger.error(msg)
-            self.afc.run_script("PAUSE")
-
-    def _start_unload_assist(self, slot: int) -> None:
-        """
-        Run rollback assist through the cut and tip forming of an unload.
-
-        A stopped ACE holds the filament, so the tip forming's long retracts
-        stall the extruder against it; in rollback assist the ACE reels in what
-        the extruder pushes back. _stop_feed_assist ends it before the unwind.
-
-        :param slot: 0-based ACE slot index of the lane being unloaded.
-        """
-        if not (self._ace
-                and self._ace.connected):
-            return
-        try:
-            self._wait_for_ace_ready()
-            self._ace.start_rollback_assist(slot)
-            self._rollback_assist_active.add(slot)
-            self.logger.debug(f"ACE {self.name}: rollback assist on slot {slot} for the unload")
-        except Exception as e:
-            self.logger.warning(f"ACE {self.name}: rollback assist on slot {slot} failed: {e}")
-
-    def _stop_feed_assist(self, slot: int) -> None:
-        """
-        Disable feed assist on a slot, ending a rollback assist there first.
-
-        The slot stays tracked active when the stop fails, so the next call
-        retries it instead of leaving rollback assist running against an unconfirmed stop.
-
-        :param slot: 0-based ACE slot index.
-        """
-        if slot in self._rollback_assist_active:
-            if (self._ace
-                and self._ace.connected):
-                try:
-                    self._wait_for_ace_ready()
-                    self._ace.stop_feed_assist_sync(slot)
-                    self._rollback_assist_active.discard(slot)
-                except Exception as e:
-                    self.logger.error(f"Failed to stop rollback assist slot {slot}: {e}")
-            else:
-                self._rollback_assist_active.discard(slot)
-        super()._stop_feed_assist(slot)
+            self.afc.run_script("PAUSE", gcmd="callback")
 
     def _scan_ace_candidates(self) -> List[str]:
         """
@@ -1430,7 +1394,8 @@ class afcACE2(afcACE):
         :return ACE2Connection: A configured :class:`ACE2Connection` instance.
         """
         return ACE2Connection(reactor=reactor, serial_port=serial_port, logger=logger,
-                              baud_rate=baud_rate, ace_index=self.ace_index, ace_uid=self.ace_uid)
+                              baud_rate=baud_rate, ace_index=self.ace_index, ace_uid=self.ace_uid,
+                              debug=self.debug)
 
     def _reader_sibling_slot(self, slot: int) -> Optional[int]:
         """

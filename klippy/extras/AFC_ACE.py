@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKIN
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from gcode import GCodeCommand, GCodeDispatch
+    from extras.AFC_utils import AFCGcmd
     from reactor import SelectReactor as Reactor
     from extras.AFC_lane import AFCLane
     from extras.heaters import PrinterHeaters
@@ -57,6 +58,12 @@ try: from extras.AFC_unit import afcUnit
 except:
     error_str = ERROR_STR.format(import_lib="AFC_unit", trace=traceback.format_exc())
     raise error(error_str)
+
+try: from extras.AFC_respond import AFCprompt
+except:
+    error_str = ERROR_STR.format(import_lib="AFC_respond", trace=traceback.format_exc())
+    raise error(error_str)
+
 # The firmware reports every tag in Anycubic's format (version 101), OpenCubic's
 # decodes of other makers' tags included, with no brand: tell brands apart by
 # SKU. Bambu Lab's is its material-colour code (A00-W01), Anycubic's AHPLSL-107.
@@ -169,6 +176,9 @@ SENSOR_POLL_S = 0.02
 STOP_CONFIRM_TRIES = 3
 # Times a long load feed that ends in feed_error is resent for what it has left.
 LOAD_FEED_ERROR_RESENDS = 2
+# Seconds a Loaded lane's slot must read empty on every settled poll before the
+# lane is unloaded. Well past the few polls a reset or power-up reads 'empty'.
+STALE_LOADED_EMPTY_S = 30.0
 
 def _ams_box_logo(title: str, n_slots: int, name: str) -> str:
     """
@@ -343,6 +353,12 @@ class afcACE(afcUnit):
         # The head retracts at least this much on its own before the ACE pulls
         # at all (rollback assist or unwind)
         self.unload_head_first = config.getfloat("unload_head_first", 50.0, minval=0.0)
+        # Thresholds/poll rate for the cut/tip-form reactive assist, see _start_reactive_assist.
+        self.reactive_unwind_threshold = config.getfloat("reactive_unwind_threshold", 5.0,
+                                                          minval=0.5)
+        self.reactive_feed_threshold = config.getfloat("reactive_feed_threshold", 5.0, minval=0.5)
+        self.reactive_unwind_poll_interval = config.getfloat("reactive_unwind_poll_interval", 0.05,
+                                                             minval=0.01)
         # Max seconds to wait for the unit's own load-to-toolhead-and-back
         # cycle; scales with PTFE / hub distance.
         self.prep_ready_timeout = config.getfloat("prep_ready_timeout", 90.0, minval=1.0)
@@ -367,6 +383,13 @@ class afcACE(afcUnit):
         # the extruder's tool_load_speed, so the gears catch the tip wherever it
         # arrives in that window.
         self.sensor_to_gears_catch = config.getfloat("sensor_to_gears_catch", 0.0, minval=0.0)
+        # mm the unit keeps feeding past the toolhead sensor, alongside the extruder's
+        # tool_stn advance and at its speed, so a sensor above the extruder gears still
+        # hands the tip to them. 0 leaves the whole tool_stn to the extruder.
+        # Default 0 when sensor_to_gears is set: that push already hands the tip to the
+        # gears (the Creator 5), and this one would feed about 20 mm more after it.
+        self.load_gear_push = config.getfloat(
+            "load_gear_push", 0.0 if self.sensor_to_gears > 0 else 20.0, minval=0.0)
         # Extra mm (beyond dist_hub) to retract when ejecting a hub-staged lane,
         # so the filament clears the hub and pulls fully back into the unit.
         self.eject_buffer = config.getfloat("eject_buffer", 475.0, minval=0.0)
@@ -440,10 +463,16 @@ class afcACE(afcUnit):
         self._assist_stopping: set[int] = set()
         # One-shot latch so a sustained jam pauses once, not every heartbeat.
         self._stuck_tripped = False
+        # Reactive feed/unwind during a cut/tip-form macro, see _start_reactive_assist.
+        self._reactive_assist_timer: Optional[Any] = None
+        self._reactive_assist_state: Optional[Dict[str, Any]] = None
         self._slot_inventory: List[Dict[str, Any]] = [{} for _ in range(self.SLOTS_PER_UNIT)]
         self._operation_active = False
-        # Slot whose unload rollback assist waits for the nozzle to heat
-        self._pending_unload_assist: Optional[int] = None
+
+        # Hub calibration wizard: lanes selected for the current eject/reinsert
+        # run, and each one's load_to_hub value from before it was suspended.
+        self._pending_hub_calibration_lanes: List[str] = []
+        self._hub_calibration_saved_lane_load_to_hub: Dict[str, bool] = {}
 
         self._dry_rotate_timer: Any = None
         self._dry_rotate_started = 0.0
@@ -462,6 +491,14 @@ class afcACE(afcUnit):
         # out), and lanes already sent to stage a spool left half-loaded
         self._seen_empty_idle: set[str] = set()
         self._stage_attempted: set[str] = set()
+        # Lanes whose insert was dispatched but whose slot has not yet read 'ready'
+        # on a settled poll. Staging after an insert re-baselines the next poll, so
+        # a spool pulled out during it never shows a ready -> empty edge; for these
+        # lanes an empty slot on a settled poll is the removal instead.
+        self._unconfirmed_inserts: set[str] = set()
+        # When each Loaded lane's slot first read empty on a settled poll, for
+        # lanes whose removal edge was lost; see STALE_LOADED_EMPTY_S.
+        self._empty_since: dict[str, float] = {}
         self._last_move_error: Optional[str] = None
         self._hw_status_time: Optional[float] = None
         self._temp_info_time: Optional[float] = None
@@ -484,6 +521,18 @@ class afcACE(afcUnit):
         self.gcode.register_mux_command('AFC_ACE_CALIBRATE_HUB', "UNIT", self.name,
                                         self.cmd_AFC_ACE_CALIBRATE_HUB,
                                         desc=self.cmd_AFC_ACE_CALIBRATE_HUB_help)
+        self.gcode.register_mux_command('AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT', "UNIT", self.name,
+                                        self.cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT,
+                                        desc=self.cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT_help)
+        self.gcode.register_mux_command('AFC_ACE_CALIBRATE_HUB_EJECT', "UNIT", self.name,
+                                        self.cmd_AFC_ACE_CALIBRATE_HUB_EJECT,
+                                        desc=self.cmd_AFC_ACE_CALIBRATE_HUB_EJECT_help)
+        self.gcode.register_mux_command('AFC_ACE_CALIBRATE_HUB_RUN', "UNIT", self.name,
+                                        self.cmd_AFC_ACE_CALIBRATE_HUB_RUN,
+                                        desc=self.cmd_AFC_ACE_CALIBRATE_HUB_RUN_help)
+        self.gcode.register_mux_command('AFC_ACE_CALIBRATE_HUB_CANCEL', "UNIT", self.name,
+                                        self.cmd_AFC_ACE_CALIBRATE_HUB_CANCEL,
+                                        desc=self.cmd_AFC_ACE_CALIBRATE_HUB_CANCEL_help)
         self.gcode.register_mux_command('AFC_ACE_STATUS', "UNIT", self.name,
                                         self.cmd_AFC_ACE_STATUS, desc=self.cmd_AFC_ACE_STATUS_help)
         self.gcode.register_mux_command('AFC_ACE_LANE_RESET', "UNIT", self.name,
@@ -808,7 +857,7 @@ class afcACE(afcUnit):
         :return ACEConnection: the new connection
         """
         return ACEConnection(reactor=reactor, serial_port=serial_port, logger=logger,
-                             baud_rate=baud_rate, ace_index=self.ace_index)
+                             baud_rate=baud_rate, ace_index=self.ace_index, debug=self.debug)
 
     def _deferred_ace_connect(self, eventtime: float) -> None:
         """
@@ -916,6 +965,7 @@ class afcACE(afcUnit):
         # Re-baseline on the first heartbeat, or every 'ready' slot would read as
         # a fresh insert and (on V1) be auto-staged to the hub.
         self._prev_states_stale = True
+        self._empty_since.clear()
 
         self._ace.status_callback = self._on_hw_status_callback
         # Re-establish feed assist after a USB drop/reconnect (common on this
@@ -934,8 +984,12 @@ class afcACE(afcUnit):
             self.logger.info("ACE reconnected, re-establishing feed assist for the active lane")
         self._feed_assist_active.clear()
         # After a reset the unit reports slots 'empty' for several polls, so force
-        # a re-baseline to avoid a false runout on a still-present spool.
+        # a re-baseline to avoid a false runout on a still-present spool. A lane
+        # staged just before the reset, still pending its settle poll, would
+        # otherwise read as a confirmed-then-removed insert on that false empty.
         self._prev_states_stale = True
+        self._empty_since.clear()
+        self._unconfirmed_inserts.clear()
         # Defer off the reconnect/serial path so the ACE acks don't block it.
         self.afc.reactor.register_callback(self._resync_assist_after_reconnect)
         # The reset also undid any setup listeners made (AFC_ACE2_rfid's
@@ -1022,7 +1076,7 @@ class afcACE(afcUnit):
             self._current_action = action
         if self._operation_active:
             return
-        self._sync_slot_states(result)
+        self._sync_slot_states(result, gcmd="callback")
         self._maybe_assist_watchdog()
         self._check_stuck(result)
 
@@ -1136,8 +1190,8 @@ class afcACE(afcUnit):
         - Virtual (pinless) hub: no physical sensor, so synthesize the live signal
           from tool_loaded (occupied when loaded to toolhead, clear when only
           staged or empty).
-        - Real hub switch: its own pin callback drives raw_load_state, so we must
-          not override it here.
+        - Real hub switch: the hub reads its own pin, so raw_load_state is left
+          alone.
 
         :param lane: Lane whose hub-presence signal to drive.
         :param state: Unused for the live signal (kept for call-site symmetry);
@@ -1146,7 +1200,7 @@ class afcACE(afcUnit):
         if self._is_virtual_hub(lane):
             lane._load_state = lane.tool_loaded
 
-    def _sync_slot_states(self, hw_status: Dict[str, Any]) -> None:
+    def _sync_slot_states(self, hw_status: Dict[str, Any], gcmd: AFCGcmd) -> None:
         """
         Sync lane prep/load state from ACE hardware slot status.
 
@@ -1156,6 +1210,7 @@ class afcACE(afcUnit):
         :param hw_status: ACE hardware status dict containing the per-slot
             `slots` list whose `status` field drives each lane's prep/load
             state, insert/remove runout handling, and tooled-state restore.
+        :param gcmd: command context the sync is run through
         """
         slots = hw_status.get("slots", [])
 
@@ -1236,6 +1291,11 @@ class afcACE(afcUnit):
             if (slot_ready and not slot_transient and prep_done and stale_loaded):
                 self._stage_attempted.add(lane.name)
                 self.logger.info(f"ACE: {lane.name} is loaded but not staged, staging it to the hub")
+            if (slot_ready
+                and not slot_transient
+                and not resync_prev
+                and not unit_busy):
+                self._unconfirmed_inserts.discard(lane.name)
 
             # Slot ready but lane stuck in NONE, restore loaded state.
             if (slot_ready
@@ -1248,13 +1308,13 @@ class afcACE(afcUnit):
                     self.logger.info(f"ACE: {lane.name} restoring TOOLED state from saved vars")
                     lane.loaded_to_hub = True
                     self._set_hub_state(lane, True)
-                    lane.sync_to_extruder()
+                    lane.sync_to_extruder(gcmd=gcmd)
                     if self.afc.current == lane.name:
                         self.afc.spool.set_active_spool(lane.spool_id)
-                        self.lane_tool_loaded(lane)
+                        self.lane_tool_loaded(lane, gcmd=gcmd)
                         lane.status = AFCLaneState.TOOLED
                     else:
-                        self.lane_tool_loaded_idle(lane)
+                        self.lane_tool_loaded_idle(lane, gcmd=gcmd)
                         # Mark idle tool-loaded lanes TOOLED too, otherwise status stays NONE and
                         # this restore block re-fires on every hardware poll.
                         lane.status = AFCLaneState.TOOLED
@@ -1264,8 +1324,9 @@ class afcACE(afcUnit):
                 else:
                     if lane.name in self._hub_load_suppressed:
                         lane._load_suppressed = True
+                    self._unconfirmed_inserts.add(lane.name)
                     eventtime = self.afc.reactor.monotonic()
-                    self._dispatch_load_runout(lane, eventtime, True)
+                    self._dispatch_load_runout(lane, eventtime, True, gcmd=gcmd)
 
             # Filament removed, skip on first callback after operation (stale _prev_slot_states)
             # and while the unit is busy (its own cycle flickers slots 'empty', which would fire
@@ -1277,13 +1338,60 @@ class afcACE(afcUnit):
                 self._hub_load_suppressed.discard(lane.name)
                 prev_ready = self._prev_slot_states.get(lane.name)
                 if prev_ready:
+                    self._unconfirmed_inserts.discard(lane.name)
                     eventtime = self.afc.reactor.monotonic()
-                    self._dispatch_load_runout(lane, eventtime, False)
+                    self._dispatch_load_runout(lane, eventtime, False, gcmd=gcmd)
+                elif (lane.name in self._unconfirmed_inserts
+                      and lane.status == AFCLaneState.LOADED
+                      and not lane.tool_loaded):
+                    # Never settled into a confirmed ready before the spool left
+                    # again, so there's no real runout, just a marker to clear.
+                    self._unconfirmed_inserts.discard(lane.name)
+                    self._unload_lane_with_empty_slot(lane, gcmd=gcmd)
+                elif (prep_done
+                      and lane.status == AFCLaneState.LOADED
+                      and not lane.tool_loaded
+                      and not lane.loaded_to_hub):
+                    # Loaded over an empty slot with no edge to act on: the spool
+                    # left while slot sync was paused or re-baselining.
+                    try:
+                        now = self.afc.reactor.monotonic()
+                    except Exception:
+                        now = None
+                    if now is not None:
+                        since = self._empty_since.setdefault(lane.name, now)
+                        if now - since >= STALE_LOADED_EMPTY_S:
+                            self.logger.info(f"ACE: {lane.name} slot has read empty for "
+                                             f"{now - since:.0f}s, unloading the lane")
+                            self._unload_lane_with_empty_slot(lane, gcmd=gcmd)
+                else:
+                    self._empty_since.pop(lane.name, None)
+
+            if (slot_ready
+                and not slot_transient):
+                self._empty_since.pop(lane.name, None)
 
             if not slot_transient:
                 self._prev_slot_states[lane.name] = slot_ready
 
-    def _dispatch_load_runout(self, lane: AFCLane, eventtime: float, load_state: bool) -> None:
+    def _unload_lane_with_empty_slot(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
+        """
+        Leave a lane whose slot is empty in the state a removal of its spool
+        leaves: no inventory, not staged, not prepped, status NONE. No runout
+        handling runs, since no spool left during this call.
+
+        :param lane: Lane whose slot reads empty.
+        :param gcmd: command context the unload LED macros run through
+        """
+        self.on_filament_remove(lane, gcmd=gcmd)
+        lane.prep_state = False
+        lane.set_unloaded(gcmd=gcmd)
+        self._prev_slot_states[lane.name] = False
+        self._empty_since.pop(lane.name, None)
+        self.afc.save_vars()
+
+    def _dispatch_load_runout(self, lane: AFCLane, eventtime: float, load_state: bool,
+                              gcmd: AFCGcmd) -> None:
         """
         Run a lane's load/runout handler with its failures made visible.
 
@@ -1294,6 +1402,7 @@ class afcACE(afcUnit):
         :param lane: Lane whose load switch changed.
         :param eventtime: Reactor event time of the change.
         :param load_state: True when filament is present at the load switch.
+        :param gcmd: command context the dispatch is run through
         """
         try:
             lane.handle_load_runout(eventtime, load_state)
@@ -1307,7 +1416,7 @@ class afcACE(afcUnit):
                                          f"handling failed: {e}\n"
                                          "Filament may still be loaded in the toolhead, check the "
                                          "toolhead before resuming.",
-                                         pause=self.afc.function.in_print())
+                                         pause=self.afc.function.in_print(), gcmd=gcmd)
             except Exception:
                 self.logger.debug("Unable to raise AFC error for the failed runout handler",
                                   traceback=traceback.format_exc())
@@ -1452,12 +1561,13 @@ class afcACE(afcUnit):
         return slot
 
     # Unit interface overrides
-    def prep_load(self, lane: AFCLane) -> None:
+    def prep_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         No-op for ACE: filament transport to the hub is handled in
         prep_post_load via serial feed, not during prep_load.
 
         :param lane: Lane being prepped (unused).
+        :param gcmd: command context, unused here but accepted for interface parity
         """
         pass
 
@@ -1473,7 +1583,7 @@ class afcACE(afcUnit):
         except Exception:
             return False
 
-    def on_filament_insert(self, lane: AFCLane) -> None:
+    def on_filament_insert(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         ACE-specific insertion: refresh RFID inventory, apply spool defaults, sync to spoolman.
 
@@ -1481,6 +1591,7 @@ class afcACE(afcUnit):
             is refreshed, filament defaults/Spoolman are applied, a freshly
             staged or remembered spool id is restored, and the base
             on_filament_insert is then called.
+        :param gcmd: command context the insert is run through
         """
         slot = self._get_slot(lane.name)
         if slot >= self.SLOTS_PER_UNIT:
@@ -1490,12 +1601,15 @@ class afcACE(afcUnit):
         # spool; the staged id lets a fresh scan survive remember_spool off.
         staged_spool_id = getattr(lane, '_afc_staged_spool_id', None)
         lane._afc_staged_spool_id = None
-        self.afc.spool.clear_values(lane)
+        # set_loaded() just sent the lookup for a staged spool; it must still apply
+        self.afc.spool.clear_values(lane, cancel_lookups=False)
         # The firmware reads the tag as the filament goes in: apply it now.
+        # (The ACE 2 reads the tag host-side (AFC_ACE2_rfid) on the post_insert
+        # event instead.)
         if self._uses_firmware_rfid:
             slot_info = self._read_slot_tag(slot)
             if apply_filament_defaults is not None:
-                self.afc.spool._set_values(lane)
+                self.afc.spool._set_values(lane, gcmd=gcmd)
                 apply_filament_defaults(
                     lane, slot_info,
                     color_converter=rgb_array_to_hex,
@@ -1514,15 +1628,15 @@ class afcACE(afcUnit):
             and not lane.spool_id
             and (staged_spool_id is not None
                  or lane.remember_spool)):
-            self.afc.spool.set_spoolID(lane, saved_spool_id)
+            self.afc.spool.set_spoolID(lane, saved_spool_id, gcmd=gcmd)
         else:
             if not self._uses_firmware_rfid:
-                self.afc.spool._set_values(lane)
+                self.afc.spool._set_values(lane, gcmd=gcmd)
         self.lane_illuminate_spool(lane)
         self._hub_load_suppressed.discard(lane.name)
         self.afc.save_vars()
         try:
-            self.prep_post_load(lane)
+            self.prep_post_load(lane, gcmd=gcmd)
         except Exception as e:
             self.logger.error(f"ACE on_filament_insert: prep_post_load error for {lane.name}: {e}")
         # The spool has just spun (preload/feed-to-hub swept the tag past the
@@ -1533,7 +1647,7 @@ class afcACE(afcUnit):
         except Exception as e:
             self.logger.error(
                 f"ACE on_filament_insert: post_insert event error for {lane.name}: {e}")
-        super().on_filament_insert(lane)
+        super().on_filament_insert(lane, gcmd=gcmd)
 
     #: After an insert without a tag read, how long and how often to ask again.
     TAG_WATCH_S = 60.0
@@ -1572,12 +1686,13 @@ class afcACE(afcUnit):
 
         self.reactor.register_callback(watch)
 
-    def on_filament_remove(self, lane: AFCLane) -> None:
+    def on_filament_remove(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         ACE-specific removal: clear slot inventory and hub state.
 
         :param lane: Lane whose slot was emptied; its cached RFID inventory and
             loaded-to-hub state are cleared.
+        :param gcmd: command context the removal is run through
         """
         slot = self._get_slot(lane.name)
         if slot < self.SLOTS_PER_UNIT:
@@ -1585,11 +1700,13 @@ class afcACE(afcUnit):
         self._hub_load_suppressed.discard(lane.name)
         self._set_toolhead_staged(lane.name, False)
         self._set_parked_near_switch(lane.name, False)
+        self._unconfirmed_inserts.discard(lane.name)
         lane.loaded_to_hub = False
         self._set_hub_state(lane, False)
 
     # TD-1 support
-    def calibrate_td1(self, cur_lane: AFCLane, dis: float, tol: float) -> Tuple[bool, str, float]:
+    def calibrate_td1(self, cur_lane: AFCLane, dis: float, tol: float,
+                      gcmd: AFCGcmd) -> Tuple[bool, str, float]:
         """
         Calibrate TD-1 bowden length by feeding until TD-1 device detects filament.
 
@@ -1598,16 +1715,17 @@ class afcACE(afcUnit):
         :param cur_lane: Lane to calibrate.
         :param dis: Step size in mm for incremental feeding.
         :param tol: Tolerance (unused for ACE).
+        :param gcmd: command context, unused here but accepted for interface parity
         :return tuple: (success, message, distance) from _calibrate_td1_inner.
         """
         self._operation_active = True
         try:
-            return self._calibrate_td1_inner(cur_lane, dis, tol)
+            return self._calibrate_td1_inner(cur_lane, dis, tol, gcmd=gcmd)
         finally:
             self._operation_active = False
             self._prev_states_stale = True
 
-    def prep_capture_td1(self, cur_lane: AFCLane) -> Optional[Tuple[bool, str]]:
+    def prep_capture_td1(self, cur_lane: AFCLane, gcmd: AFCGcmd) -> Optional[Tuple[bool, str]]:
         """
         ACE TD-1 capture is triggered from prep_post_load (after hub feed).
 
@@ -1615,6 +1733,7 @@ class afcACE(afcUnit):
         the stepper-based path.
 
         :param cur_lane: Lane being prepped.
+        :param gcmd: command context, unused here but accepted for interface parity
         :return Optional[tuple]: (True, message) when TD-1 capture is handled elsewhere, else
             None to fall through to the base stepper path.
         """
@@ -1623,7 +1742,7 @@ class afcACE(afcUnit):
             return True, "TD-1 capture handled by prep_post_load"
         return None
 
-    def capture_td1_data(self, cur_lane: AFCLane) -> Tuple[bool, str]:
+    def capture_td1_data(self, cur_lane: AFCLane, gcmd: AFCGcmd) -> Tuple[bool, str]:
         """
         ACE TD-1 data capture using feed_filament instead of stepper moves.
 
@@ -1631,6 +1750,7 @@ class afcACE(afcUnit):
         validating the connection and TD-1 device id.
 
         :param cur_lane: Lane to capture TD-1 data for.
+        :param gcmd: command context, unused here but accepted for interface parity
         :return tuple: (success, message) tuple, (False, reason) when prerequisites
             are unmet, else the result from _capture_td1_data_inner.
         """
@@ -1649,16 +1769,19 @@ class afcACE(afcUnit):
 
         self._operation_active = True
         try:
-            return self._capture_td1_data_inner(cur_lane, slot)
+            return self._capture_td1_data_inner(cur_lane, slot, gcmd=gcmd)
         finally:
             self._operation_active = False
 
-    def _capture_td1_data_inner(self, cur_lane: AFCLane, slot: int) -> Tuple[bool, str]:
+    def _capture_td1_data_inner(
+        self, cur_lane: AFCLane, slot: int, gcmd: AFCGcmd
+    ) -> Tuple[bool, str]:
         """
         Feed to the hub (if needed) and on to the TD-1 device, read the TD-1
         data, then retract back. Implementation of capture_td1_data.
 
         :param cur_lane: Lane to capture TD-1 data for.
+        :param gcmd: command context the AFC_error pause would be run through, if TD-1 ID invalid
         :param slot: 0-based ACE slot index for the lane.
         :return tuple: (True, message) if TD-1 data was captured, else
             (False, message).
@@ -1685,10 +1808,10 @@ class afcACE(afcUnit):
 
         self.afc.reactor.pause(self.afc.reactor.monotonic() + 5.0)
 
-        success = self.get_td1_data(cur_lane, compare_time)
+        success = self.get_td1_data(cur_lane, compare_time, gcmd=gcmd)
         if not success:
             self.afc.reactor.pause(self.afc.reactor.monotonic() + 3.0)
-            success = self.get_td1_data(cur_lane, compare_time)
+            success = self.get_td1_data(cur_lane, compare_time, gcmd=gcmd)
 
         retract_dist = feed_dist + (0 if cur_lane.loaded_to_hub else dist_hub)
         self.logger.info(f"ACE TD-1 capture: retracting {retract_dist}mm for {cur_lane.name}")
@@ -1703,8 +1826,9 @@ class afcACE(afcUnit):
             return True, f"TD-1 data captured for {cur_lane.name}"
         return False, "TD-1 data not captured (unload completed)"
 
-    def _calibrate_td1_inner(self, cur_lane: AFCLane, dis: float,
-                             tol: float) -> Tuple[bool, str, float]:
+    def _calibrate_td1_inner(
+        self, cur_lane: AFCLane, dis: float, tol: float, gcmd: AFCGcmd
+    ) -> Tuple[bool, str, float]:
         """
         Measure td1_bowden_length by feeding to the hub then incrementally on
         from the hub until the TD-1 device detects filament, then save the
@@ -1713,6 +1837,7 @@ class afcACE(afcUnit):
         :param cur_lane: Lane to calibrate.
         :param dis: Step size in mm (defaults to 50 when not positive).
         :param tol: Tolerance (unused).
+        :param gcmd: command context the AFC_error pause would be run through, if TD-1 ID invalid
         :return tuple: (success, message, measured_distance).
         """
         if (self._ace is None
@@ -1765,7 +1890,7 @@ class afcACE(afcUnit):
         # Phase 2: Feed incrementally from hub, checking TD-1 after each step
         bow_pos = 0.0
         compare_time = datetime.now()
-        while not self.get_td1_data(cur_lane, compare_time):
+        while not self.get_td1_data(cur_lane, compare_time, gcmd=gcmd):
             if bow_pos > max_bowden_length:
                 retract = bow_pos + (0 if cur_lane.loaded_to_hub else dist_hub)
                 self._ace.unwind_filament(slot, retract, self.retract_speed)
@@ -1810,12 +1935,15 @@ class afcACE(afcUnit):
         watchdog for the duration, so a background poll can't fire a runout, re-
         stage a lane, or re-enable assist against an in-flight feed/unwind.
         Saves/restores the previous flag so nested operations compose, and marks
-        prev-states stale on exit so the next poll re-baselines cleanly.
+        prev-states stale on exit so the next poll re-baselines cleanly. Also
+        clears the stale-loaded-empty timer, since a `ready` reading during the
+        gated window is otherwise lost and can never restart it.
 
         :return Any: a context manager that holds the operation flag
         """
         prev = self._operation_active
         self._operation_active = True
+        self._empty_since.clear()
         try:
             yield
         finally:
@@ -2171,16 +2299,20 @@ class afcACE(afcUnit):
                 self.logger.info(f"ACE: {lane.name} fed to its head switch "
                                  f"({fast + fed:.0f}mm), ready to load")
 
-    def prep_post_load(self, lane: AFCLane) -> None:
+    def prep_post_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Stage filament to hub via ACE serial feed.
 
         Feeds dist_hub from the slot when load_to_hub is enabled and the slot
         is prepped but not yet staged, marking the lane loaded_to_hub and
         optionally capturing TD-1 data. Retries the feed up to three times.
+        Does nothing for a lane the hub calibration wizard has suspended.
 
         :param lane: Lane to stage to the hub.
+        :param gcmd: command context the TD-1 capture is run through, if any
         """
+        if lane.name in self._hub_calibration_saved_lane_load_to_hub:
+            return
         if self.multiplex:
             # A shared head's lanes are never fed on their own: only one can sit
             # at its switch, and they load straight from the slot when asked
@@ -2227,7 +2359,7 @@ class afcACE(afcUnit):
                         and lane.td1_device_id
                         and self.afc.td1_present):
                         self.logger.info(f"ACE prep_post_load: capturing TD-1 data for {lane.name}")
-                        self.capture_td1_data(lane)
+                        self.capture_td1_data(lane, gcmd=gcmd)
                     return
                 except Exception as e:
                     if attempt < max_attempts - 1:
@@ -2240,7 +2372,7 @@ class afcACE(afcUnit):
                     self.logger.error(f"ACE prep_post_load failed for {lane.name} after "
                                       f"{max_attempts} attempts: {e}")
 
-    def eject_lane(self, lane: AFCLane) -> None:
+    def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Retract filament back into the ACE unit.
 
@@ -2249,50 +2381,80 @@ class afcACE(afcUnit):
         the filament back into the unit. If it's loaded past the hub (to the
         toolhead) fall back to the full unload length (dist_hub + bowden).
 
+        A lane that is neither staged nor tool-loaded over an empty slot has
+        nothing to retract, so it is unloaded without moving.
+
         :param lane: Lane to eject/retract back into the unit.
+        :param gcmd: command context the unload LED macros run through
+        """
+        self._eject_lane_checked(lane, gcmd=gcmd)
+
+    def _eject_lane_checked(self, lane: AFCLane, gcmd: AFCGcmd = "callback") -> bool:
+        """
+        Eject a lane and report whether the retract actually completed.
+        eject_lane's and the hub calibration wizard's shared body.
+
+        :param lane: Lane to eject/retract back into the unit.
+        :param gcmd: command context the unload LED macros run through
+        :return bool: True when the retract completed or there was nothing to retract.
         """
         try:
-            self._eject_lane_inner(lane)
+            return self._eject_lane_inner(lane, gcmd=gcmd)
         finally:
             # prepare_unload set _operation_active for an unload sequence that an
             # eject never runs, so clear it here or slot sync stays stopped.
             self._operation_active = False
             self._prev_states_stale = True
 
-    def _eject_lane_inner(self, lane: AFCLane) -> None:
+    def _eject_lane_inner(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
-        eject_lane's body; see eject_lane.
+        Eject a lane and report whether the retract actually completed. Leaves
+        an operation flag held by someone else, such as a staging feed, in place.
 
         :param lane: Lane to eject/retract back into the unit.
+        :param gcmd: command context the unload LED macros run through
+        :return bool: True when the retract completed or there was nothing to retract.
         """
         slot = self._get_slot(lane.name)
-        if (self._ace
-            and self._ace.connected):
-            # Guard the retract: it stops assist then unwinds for seconds; without
-            # this the watchdog re-enables assist on the still-loaded lane and
-            # feeds forward against the retract.
-            with self._operation():
-                try:
-                    self._stop_feed_assist(slot)
-                    self._wait_for_ace_ready()
-                    dist = self._get_eject_length(lane)
-                    self.logger.info(f"ACE eject {lane.name}: unwinding {dist:.0f}mm "
-                                     f"(dist_hub={lane.dist_hub:.0f}mm)")
-                    self._ace.unwind_filament(slot, dist, self.retract_speed)
-                    self._wait_for_feed_complete(slot, dist, self.retract_speed)
-                    self._set_toolhead_staged(lane.name, False)
-                    self._set_parked_near_switch(lane.name, False)
-                    lane.loaded_to_hub = False
-                    self._set_hub_state(lane, False)
-                    # Suppress the heartbeat's auto reload-to-hub until the spool
-                    # is removed or explicitly loaded.
-                    self._hub_load_suppressed.add(lane.name)
-                except Exception as e:
-                    self.logger.error(f"ACE eject failed for {lane.name}: {e}")
+        if not (self._ace
+                and self._ace.connected):
+            return False
+        if (not lane.tool_loaded
+            and not lane.loaded_to_hub
+            and self._slot_reports_empty(slot)):
+            self.logger.info(f"ACE eject {lane.name}: slot is empty, nothing to unwind")
+            self._unload_lane_with_empty_slot(lane, gcmd=gcmd)
+            return True
+        # Guard the retract: it stops assist then unwinds for seconds; without
+        # this the watchdog re-enables assist on the still-loaded lane and
+        # feeds forward against the retract.
+        with self._operation():
+            try:
+                self._stop_feed_assist(slot)
+                self._wait_for_ace_ready()
+                dist = self._get_eject_length(lane)
+                self.logger.info(f"ACE eject {lane.name}: unwinding {dist:.0f}mm "
+                                 f"(dist_hub={lane.dist_hub:.0f}mm)")
+                self._ace.unwind_filament(slot, dist, self.retract_speed)
+                if not self._wait_for_feed_complete(slot, dist, self.retract_speed):
+                    self.logger.error(f"ACE eject failed for {lane.name}: retract did not complete")
+                    return False
+                self._set_toolhead_staged(lane.name, False)
+                self._set_parked_near_switch(lane.name, False)
+                lane.loaded_to_hub = False
+                self._set_hub_state(lane, False)
+                # Suppress the heartbeat's auto reload-to-hub until the spool
+                # is removed or explicitly loaded.
+                self._hub_load_suppressed.add(lane.name)
+                return True
+            except Exception as e:
+                self.logger.error(f"ACE eject failed for {lane.name}: {e}")
+                return False
 
     def lane_move(self, cur_lane: AFCLane, distance: float, speed_mode: Any) -> None:
         """
-        Move filament via ACE serial instead of stepper.
+        Move filament via ACE serial instead of stepper. Feed assist on the slot is
+        stopped for the move and restored after it on the active lane.
 
         :param cur_lane: Lane to move.
         :param distance: Signed distance in mm; positive feeds, negative unwinds.
@@ -2304,6 +2466,12 @@ class afcACE(afcUnit):
             or not self._ace.connected):
             self.logger.error("ACE not connected for lane_move")
             return
+        had_assist = slot in self._feed_assist_active
+        if had_assist:
+            # A move ends assist on the unit even if the stop's ack times out, so
+            # always drop tracking here instead of leaving it stuck "on".
+            self._stop_feed_assist(slot)
+            self._feed_assist_active.discard(slot)
         with self._operation():
             try:
                 self._wait_for_ace_ready()
@@ -2315,6 +2483,9 @@ class afcACE(afcUnit):
                                              else self.retract_speed)
             except Exception as e:
                 self.logger.error(f"ACE lane_move failed: {e}")
+        if (had_assist
+            and self._active_assist_lane() == cur_lane.name):
+            self._reconcile_feed_assist(cur_lane.name)
 
     def lane_unload(self, cur_lane: AFCLane) -> bool:
         """
@@ -2375,7 +2546,7 @@ class afcACE(afcUnit):
             reactor.pause(reactor.monotonic() + 0.1)
 
     def system_Test(self, cur_lane: AFCLane, delay: float, assignTcmd: bool,
-                     enable_movement: bool) -> bool:
+                    enable_movement: bool, gcmd: AFCGcmd) -> bool:
         """
         ACE system test, query hardware slot status instead of physical switches.
 
@@ -2387,12 +2558,13 @@ class afcACE(afcUnit):
         :param delay: Unused (kept for interface compatibility).
         :param assignTcmd: When True, assign the lane's tool (Tn) command.
         :param enable_movement: Unused (kept for interface compatibility).
+        :param gcmd: command context the led macros are run through, if any
         :return bool: True if the lane passed the prep checks, else False.
         """
         msg = ''
         succeeded = True
 
-        cur_lane.unsync_to_extruder(False)
+        cur_lane.unsync_to_extruder(False, gcmd=gcmd)
         self.afc.reactor.pause(self.afc.reactor.monotonic() + 0.7)
         self._wait_first_connect()
 
@@ -2400,28 +2572,42 @@ class afcACE(afcUnit):
         if (self._ace is not None
             and self._ace.connected):
             slot = self._get_slot(cur_lane.name)
-            slot_ready = None
-            for attempt in range(3):
+            status_read = False
+            # The ACE can stay silent for a few seconds after connect, so retry a
+            # timed-out read rather than take the slot for empty.
+            attempts = 3
+            for attempt in range(1, attempts + 1):
                 try:
                     hw_status = self._ace.get_status(timeout=2.0)
-                    if isinstance(hw_status, dict):
-                        slots = hw_status.get("slots", [])
-                        if (slot < len(slots)
-                            and isinstance(slots[slot], dict)):
-                            slot_ready = slots[slot].get("status", "") == "ready"
-                    break
+                except ACETimeoutError as e:
+                    self.logger.debug(f"ACE get_status failed during PREP "
+                                      f"(attempt {attempt}/{attempts}): {e}")
+                    continue
                 except Exception as e:
-                    self.logger.debug(f"ACE get_status failed during PREP (try {attempt + 1}): {e}")
-            if slot_ready is None:
-                # No answer: keep the saved state. Reading it as empty makes the
-                # next poll treat the spool as a fresh insert, which clears it.
-                slot_ready = bool(cur_lane.tool_loaded or cur_lane.loaded_to_hub
-                                  or cur_lane.status in (AFCLaneState.LOADED,
-                                                         AFCLaneState.TOOLED))
-            cur_lane.prep_state = slot_ready
-            if not slot_ready:
-                cur_lane.loaded_to_hub = False
-                self._set_hub_state(cur_lane, False)
+                    self.logger.debug(f"ACE get_status failed during PREP: {e}")
+                    break
+                status_read = True
+                if isinstance(hw_status, dict):
+                    slots = hw_status.get("slots", [])
+                    if (slot < len(slots)
+                        and isinstance(slots[slot], dict)):
+                        slot_ready = slots[slot].get("status", "") == "ready"
+                        cur_lane.prep_state = slot_ready
+                        if not slot_ready:
+                            cur_lane.loaded_to_hub = False
+                            self._set_hub_state(cur_lane, False)
+                break
+            # No answer is not "empty": keep a lane saved as staged, tooled or
+            # Loaded, or the first heartbeat reads it as a fresh insert and stages
+            # (or clears) it again.
+            if (not status_read
+                and (cur_lane.loaded_to_hub
+                     or cur_lane.tool_loaded
+                     or cur_lane.status in (AFCLaneState.LOADED,
+                                            AFCLaneState.TOOLED))):
+                self.logger.info(f"ACE {self.name}: {cur_lane.name} slot status unread "
+                                 f"during PREP, keeping its saved loaded state")
+                cur_lane.prep_state = True
         else:
             msg = '<span class=error--text>ACE NOT CONNECTED</span>'
             succeeded = False
@@ -2429,14 +2615,14 @@ class afcACE(afcUnit):
         if succeeded:
             if not cur_lane.prep_state:
                 if not cur_lane.raw_load_state:
-                    self.lane_not_ready(cur_lane)
+                    self.lane_not_ready(cur_lane, gcmd=gcmd)
                     msg += '<span class=success--text>EMPTY READY FOR SPOOL</span>'
                 else:
-                    self.lane_fault(cur_lane)
+                    self.lane_fault(cur_lane, gcmd=gcmd)
                     msg += '<span class=error--text>CHECK FILAMENT Prep: False - Load: True</span>'
                     succeeded = False
             else:
-                self.lane_loaded(cur_lane)
+                self.lane_loaded(cur_lane, gcmd=gcmd)
                 msg += "<span class=success--text>LOCKED</span>"
                 # The slot "ready" status is the ACE's load indicator, so don't
                 # gate LOADED on raw_load_state (the virtual hub signal).
@@ -2467,10 +2653,13 @@ class afcACE(afcUnit):
                     else:
                         cur_lane.tool_loaded = False
 
-                # Assume filament staged at hub on startup
+                # A V1 unit preloads a fresh spool to the hub itself, so its ready slot
+                # is staged. The ACE 2 is staged only by prep_post_load, and the saved
+                # loaded_to_hub already says whether that happened.
                 if (not cur_lane.tool_loaded
                     and not cur_lane.loaded_to_hub):
-                    if cur_lane.load_to_hub:
+                    if (cur_lane.load_to_hub
+                        and self._preloads_to_hub_on_insert):
                         cur_lane.loaded_to_hub = True
                         self._set_hub_state(cur_lane, True)
 
@@ -2478,17 +2667,17 @@ class afcACE(afcUnit):
                     and cur_lane.extruder_obj.lane_loaded == cur_lane.name):
                     cur_lane.loaded_to_hub = True
                     self._set_hub_state(cur_lane, True)
-                    cur_lane.sync_to_extruder()
-                    msg += cur_lane.extruder_obj.prep_on_shuttle_check(cur_lane)
+                    cur_lane.sync_to_extruder(gcmd=gcmd)
+                    msg += cur_lane.extruder_obj.prep_on_shuttle_check(cur_lane, gcmd=gcmd)
 
                     if self.afc.current == cur_lane.name:
                         self.afc.spool.set_active_spool(cur_lane.spool_id)
-                        self.lane_tool_loaded(cur_lane)
+                        self.lane_tool_loaded(cur_lane, gcmd=gcmd)
                         cur_lane.status = AFCLaneState.TOOLED
                         self.printer.send_event("afc:tool_loaded", cur_lane)
+                        cur_lane.enable_buffer()
                     else:
-                        self.lane_tool_loaded_idle(cur_lane)
-                    cur_lane.enable_buffer()
+                        self.lane_tool_loaded_idle(cur_lane, gcmd=gcmd)
 
                     # Start assist for any lane confirmed in the toolhead
                     # (afc.current may be None on toolchangers during prep);
@@ -2630,9 +2819,14 @@ class afcACE(afcUnit):
                                 slot: int) -> Tuple[bool, str, float]:
         """
         Feed in calibration_step increments until the toolhead sensor trips,
-        record that distance as afc_bowden_length (and afc_unload_bowden_length),
-        retract, and rewrite the values to config. Implementation of
-        calibrate_bowden.
+        retract, and rewrite afc_bowden_length and afc_unload_bowden_length to
+        config. Implementation of calibrate_bowden.
+
+        afc_bowden_length is what a load of a staged lane feeds: from where the
+        lane parks, dist_hub out of the slot, to the toolhead sensor. A staged
+        lane starts at that park point, so its measurement is saved as-is. An
+        unstaged lane starts in the slot, dist_hub before it, so dist_hub is
+        subtracted.
 
         :param cur_lane: Lane to calibrate.
         :param cur_hub: Hub object the measured bowden length is saved to.
@@ -2645,6 +2839,10 @@ class afcACE(afcUnit):
 
         if cur_lane.get_toolhead_pre_sensor_state():
             return False, "Toolhead sensor already triggered, unload first", 0
+
+        if (not self._is_virtual_hub(cur_lane)
+            and cur_hub.state):
+            return False, "Hub sensor already triggered, clear the hub first", 0
 
         old_bowden = getattr(cur_hub, 'afc_bowden_length', 0)
         max_distance = 6000
@@ -2674,10 +2872,11 @@ class afcACE(afcUnit):
 
         retract_dist = distance + 5
         self.logger.info(f"ACE calibrate: retracting {retract_dist:.0f}mm")
+        retract_ok = False
         try:
             self._wait_for_ace_ready()
             self._ace.unwind_filament(slot, retract_dist, self.retract_speed)
-            self._wait_for_feed_complete(slot, retract_dist, self.retract_speed)
+            retract_ok = self._retract_completed(slot, retract_dist)
             self._wait_for_ace_ready(timeout=15.0)
         except Exception as e:
             self.logger.error(f"ACE calibrate: retract failed: {e}")
@@ -2685,25 +2884,79 @@ class afcACE(afcUnit):
         cur_lane.extruder_obj.clear_stale_sensor_state(cur_lane)
         self.afc.reactor.pause(self.afc.reactor.monotonic() + 2.0)
 
-        unload_distance = distance
+        if not retract_ok:
+            return False, (f"Retract after the toolhead sensor triggered at {distance:.0f}mm "
+                           "did not complete, filament may still be in the toolhead. "
+                           "afc_bowden_length was not changed."), distance
 
-        if cur_lane.loaded_to_hub:
+        if (not cur_lane.loaded_to_hub
+            and cur_lane.dist_hub > 0):
             dist_hub = cur_lane.dist_hub
-            if dist_hub > 0:
-                self.logger.info(f"ACE calibrate: filament at hub, adding dist_hub="
-                                 f"{dist_hub:.0f}mm to measured {distance:.1f}mm")
-                distance += dist_hub
+            if distance <= dist_hub:
+                return False, (f"Measured {distance:.0f}mm does not reach past "
+                               f"dist_hub={dist_hub:.0f}mm. Check dist_hub."), distance
+            self.logger.info(f"ACE calibrate: lane not staged, subtracting dist_hub="
+                             f"{dist_hub:.0f}mm from measured {distance:.1f}mm")
+            distance -= dist_hub
 
         bowden_dist = round(distance, 2)
         cal_msg = f'\n afc_bowden_length: New: {bowden_dist} Old: {old_bowden}'
         cur_hub.afc_bowden_length = bowden_dist
-        cur_hub.afc_unload_bowden_length = unload_distance
+        cur_hub.afc_unload_bowden_length = bowden_dist
         self.afc.function.ConfigRewrite(cur_hub.fullname, "afc_bowden_length", bowden_dist, cal_msg)
-        self.afc.function.ConfigRewrite(cur_hub.fullname, "afc_unload_bowden_length", unload_distance,
-                                        f'\n afc_unload_bowden_length: {unload_distance}')
+        self.afc.function.ConfigRewrite(cur_hub.fullname, "afc_unload_bowden_length", bowden_dist,
+                                        f'\n afc_unload_bowden_length: {bowden_dist}')
 
         return (True, f"afc_bowden_length calibration: {bowden_dist}mm (was {old_bowden}mm)",
                 bowden_dist)
+
+    def lane_load_state_follows_staging(self, lane: AFCLane) -> bool:
+        """
+        An ACE lane has no load sensor, so it counts as loaded once it is staged at the hub,
+        whether the hub is virtual or a real switch.
+
+        :param lane: Lane to check
+        :return bool: Always True
+        """
+        return True
+
+    def lane_ready_for_lane_calibration(self, lane: AFCLane) -> bool:
+        """
+        A lane qualifies once it is prepped, not tool loaded, and either has a real hub
+        sensor or is direct/direct_load. load_to_hub can stage a lane almost immediately
+        after it is prepped, so a staged lane still qualifies; ejecting it is handled later.
+        A lane on a use_dist_hub hub qualifies too, since it calibrates bowden instead.
+
+        :param lane: Lane to check
+        :return bool: True when the lane is prepped, not tool loaded, and has a hub to calibrate
+        """
+        has_hub_to_calibrate = (lane.is_direct_dist()
+                                or (lane.hub_obj is not None and not lane.hub_obj.is_virtual_pin()))
+        return (lane.prep_state
+                and not lane.tool_loaded
+                and has_hub_to_calibrate)
+
+    def lane_calibration_command(self, lane: AFCLane) -> str:
+        """
+        Route a lane into the hub calibration wizard's eject-confirmation step.
+        A lane with use_dist_hub set keeps the base class's bowden routing instead,
+        since that lane's distance isn't affected by staging at a hub.
+
+        :param lane: Lane the button is for
+        :return str: gcode command string
+        """
+        if getattr(lane.hub_obj, "use_dist_hub", False):
+            return super().lane_calibration_command(lane)
+        return f"AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT UNIT={self.name} LANE={lane.name}"
+
+    def lane_calibration_all_command(self) -> str:
+        """
+        Route every eligible lane into the hub calibration wizard's
+        eject-confirmation step at once.
+
+        :return str: gcode command string
+        """
+        return f"AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT UNIT={self.name} LANE=all"
 
     def calibrate_lane(self, cur_lane: AFCLane, tol: float,
                        gcmd: GCodeCommand) -> Tuple[bool, str, float]:
@@ -2746,8 +2999,8 @@ class afcACE(afcUnit):
         except Exception:
             pass
 
-    def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: Any,
-                       gcmd: Optional[GCodeCommand]=None) -> bool:
+    def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: Any, load_to_gears: bool=False, *,
+                       gcmd: AFCGcmd) -> bool:
         """
         Full toolhead load for a stepperless ACE lane (AFC.load_sequence's
         unit_load_lane hook). Runs the ACE serial transport directly via
@@ -2756,18 +3009,18 @@ class afcACE(afcUnit):
 
         :param cur_lane: Lane to load.
         :param cur_extruder: Extruder the lane loads into.
-        :param gcmd: command context, unused here but accepted for interface parity
+        :param load_to_gears: Stop after loading filament to the extruder gears or sensor.
+        :param gcmd: command context this load is running under, if any.
         :return bool: True on a verified load, False on failure.
         """
         afc = self.afc
-        if not self._ace_load_sequence(cur_lane, cur_extruder):
+        if not self._ace_load_sequence(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd):
             return False
         cur_lane.status = AFCLaneState.TOOL_LOADED
         afc.save_vars()
         return True
 
-    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: Any,
-                        gcmd: Optional[GCodeCommand]=None) -> bool:
+    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: Any, gcmd: AFCGcmd) -> bool:
         """
         Full toolhead unload for a stepperless ACE lane (AFC.unload_sequence's
         unit_unload_lane hook). Runs the shared toolhead phase (quick-pull,
@@ -2786,13 +3039,22 @@ class afcACE(afcUnit):
             afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
             cur_lane.disable_buffer()
             cur_lane.sync_to_extruder(gcmd=gcmd)
-            cur_lane.select_lane()
-            afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd)
-            if not self._ace_unload_sequence(cur_lane, cur_extruder):
+            cur_lane.select_lane(gcmd=gcmd)
+            slot = self._get_slot(cur_lane.name)
+            self._start_reactive_assist(slot)
+            try:
+                afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd=gcmd)
+            finally:
+                # do_tool_cut_tip_form can return with its own moves still queued, so
+                # wait for them here: stopping too early would leave the tail end of
+                # that motion unassisted.
+                afc.toolhead.wait_moves()
+                self._stop_reactive_assist()
+            if not self._ace_unload_sequence(cur_lane, cur_extruder, gcmd=gcmd):
                 return False
             if afc.post_unload_macro is not None:
-                afc.run_script(afc.post_unload_macro, gcmd)
-            cur_lane.set_tool_unloaded(normal_toolchange=True)
+                afc.run_script(afc.post_unload_macro, gcmd=gcmd)
+            cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
             cur_lane.status = AFCLaneState.NONE
 
             self._set_hub_state(cur_lane, False)
@@ -2804,7 +3066,102 @@ class afcACE(afcUnit):
             # repeats this; harmless, since both calls are idempotent.
             self.finish_unload(cur_lane)
 
-    def _ace_load_sequence(self, cur_lane: AFCLane, cur_extruder: Any) -> bool:
+    def _start_reactive_assist(self, slot: int) -> None:
+        """
+        Start polling the toolhead extruder position during a cut/tip-form
+        macro, feeding or unwinding to keep the ACE-side buffer from running
+        out of travel.
+
+        :param slot: ACE slot to feed or unwind on each triggered pulse.
+        """
+        eventtime = self.afc.reactor.monotonic()
+        self._reactive_assist_state = {
+            "slot": slot,
+            "baseline": self.afc.function.get_extruder_pos(eventtime),
+            "net_retract": 0.0,
+        }
+        self._reactive_assist_timer = self.afc.reactor.register_timer(
+            self._reactive_assist_poll, eventtime + self.reactive_unwind_poll_interval)
+
+    def _reactive_assist_poll(self, eventtime: float) -> float:
+        """
+        Reactor timer callback: pulse a feed/unwind once net extruder
+        movement since baseline crosses reactive_feed_threshold or
+        reactive_unwind_threshold.
+
+        :param eventtime: reactor time this callback fired at.
+        :return float: the next time to poll at.
+        """
+        state = self._reactive_assist_state
+        if state is None:
+            return self.afc.reactor.NEVER
+        if not (self._ace
+                and self._ace.connected):
+            # Skip this poll rather than binding a move method on a disconnected
+            # or torn-down _ace, same as _reactive_pulse's own connection check.
+            return eventtime + self.reactive_unwind_poll_interval
+        current = self.afc.function.get_extruder_pos(eventtime)
+        moved = current - state["baseline"]
+        slot = state["slot"]
+        if -moved >= self.reactive_unwind_threshold:
+            self._reactive_pulse(slot, -moved, self._ace.unwind_filament, self.retract_speed,
+                                 "unwind", state, current, moved)
+        elif moved >= self.reactive_feed_threshold:
+            self._reactive_pulse(slot, moved, self._ace.feed_filament, self.feed_speed,
+                                 "feed", state, current, moved)
+        # else: within tolerance, nothing to correct this poll.
+        return eventtime + self.reactive_unwind_poll_interval
+
+    def _reactive_pulse(self, slot: int, distance: float, move: Callable[[int, float, float], Any],
+                        speed: float, label: str, state: Dict[str, Any], current: float,
+                        moved: float) -> None:
+        """
+        Issue one reactive feed/unwind pulse, rebasing the baseline and
+        net_retract only once sent, so a failed pulse retries with the
+        larger deficit next poll instead of dropping it.
+
+        :param slot: ACE slot to move.
+        :param distance: mm to feed or unwind.
+        :param move: self._ace.feed_filament or self._ace.unwind_filament.
+        :param speed: mm/s to run the pulse at.
+        :param label: "feed" or "unwind", for the warning message on failure.
+        :param state: the reactive-assist state dict to rebase on success.
+        :param current: the extruder position to rebase the baseline to.
+        :param moved: signed net movement since baseline that triggered this pulse.
+        """
+        if not (self._ace
+                and self._ace.connected
+                and self._wait_for_ace_ready(timeout=1.0)):
+            return
+        if self._reactive_assist_state is not state:
+            # The wait above can yield long enough for _stop_reactive_assist
+            # to run; don't move on a state that's since been torn down.
+            return
+        try:
+            move(slot, distance, speed)
+            state["baseline"] = current
+            state["net_retract"] -= moved
+            self.logger.debug(
+                f"ACE {self.name}: reactive {label} pulse on slot {slot}: {distance:.1f}mm")
+        except Exception as e:
+            self.logger.warning(
+                f"ACE {self.name}: reactive {label} pulse on slot {slot} failed: {e}")
+
+    def _stop_reactive_assist(self) -> float:
+        """
+        Stop the reactive feed/unwind assist.
+
+        :return float: net mm already retracted (positive) or fed
+            (negative), so a caller's own unwind can be shortened by it.
+        """
+        if self._reactive_assist_timer is not None:
+            self.afc.reactor.unregister_timer(self._reactive_assist_timer)
+            self._reactive_assist_timer = None
+        state, self._reactive_assist_state = self._reactive_assist_state, None
+        return float(state["net_retract"]) if state is not None else 0.0
+
+    def _ace_load_sequence(self, cur_lane: AFCLane, cur_extruder: Any, load_to_gears: bool=False, *,
+                           gcmd: AFCGcmd) -> bool:
         """
         ACE load transport: serial feed to toolhead area + feed assist.
 
@@ -2812,11 +3169,13 @@ class afcACE(afcUnit):
 
         :param cur_lane: Lane to load.
         :param cur_extruder: Extruder the lane loads into.
+        :param load_to_gears: Stop after loading filament to the extruder gears or sensor.
+        :param gcmd: command context this load is running under, if any.
         :return bool: True on a successful load transport.
         """
         self._operation_active = True
         try:
-            return self._ace_load_inner(cur_lane, cur_extruder)
+            return self._ace_load_inner(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
         finally:
             self._operation_active = False
             self._prev_states_stale = True
@@ -2845,16 +3204,16 @@ class afcACE(afcUnit):
         errored = self._last_move_error == "feed_error"
         return errored, success
 
-    def _ace_load_inner(self, cur_lane: AFCLane, cur_extruder: Any) -> bool:
+    def _ace_load_inner(self, cur_lane: AFCLane, cur_extruder: Any, load_to_gears: bool=False, *,
+                        gcmd: AFCGcmd) -> bool:
         """
-        ACE custom load, filament transport only.
-
-        AFC's load_sequence handles the shared toolhead engagement
-        (sync_to_extruder, tool_end, tool_stn, sensor verification,
-        buffer ram).
+        ACE custom load: serial transport to the toolhead sensor, then the tool_stn move to the
+        nozzle, unless `load_to_gears` is set.
 
         :param cur_lane: Lane to load.
         :param cur_extruder: Extruder the lane loads into.
+        :param load_to_gears: Stop after loading filament to the extruder gears or sensor.
+        :param gcmd: command context this load is running under, if any.
         :return bool: True once filament reaches the toolhead sensor; False on
             any failure (handled via handle_lane_failure).
         """
@@ -2864,7 +3223,7 @@ class afcACE(afcUnit):
         if (self._ace is None
             or not self._ace.connected):
             afc.error.handle_lane_failure(cur_lane, f"ACE not connected ({self.serial_port})",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
 
         # The ACE drives one slot at a time; a feed while another slot runs assist
@@ -2916,7 +3275,8 @@ class afcACE(afcUnit):
                        f"or run AFC_RESET for {cur_lane.name}.")
             if afc.function.in_print():
                 message += "\nOnce cleared, click resume to continue printing"
-            afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+            afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                          gcmd=gcmd)
             return False
 
         stalled = False
@@ -2972,11 +3332,11 @@ class afcACE(afcUnit):
                         afc.error.handle_lane_failure(cur_lane,
                             f"ACE feed failed for {cur_lane.name}" +
                             (self._stall_hint(cur_lane) if stalled else ""),
-                            pause=afc.function.in_print())
+                            pause=afc.function.in_print(), gcmd=gcmd)
                         return False
         except Exception as e:
             afc.error.handle_lane_failure(cur_lane, f"ACE load feed error: {e}",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
 
         # If the sensor has not triggered yet, pulse load_retry_pulse mm until it
@@ -3010,31 +3370,32 @@ class afcACE(afcUnit):
                     f"({self.load_retry_timeout:.0f}s timeout) for {cur_lane.name}."
                     + (self._stall_hint(cur_lane) if stalled
                     else "\nCheck filament path and bowden length calibration."),
-                    pause=afc.function.in_print())
+                    pause=afc.function.in_print(), gcmd=gcmd)
                 return False
 
         cur_lane.loaded_to_hub = True
         self._set_hub_state(cur_lane, True)
 
         if (self.sensor_to_gears > 0
-                and not self._push_to_gears(cur_lane, cur_extruder, slot)):
+                and not self._push_to_gears(cur_lane, cur_extruder, slot, gcmd=gcmd)):
             return False
-
-        if self._use_feed_assist(cur_lane):
-            self._start_feed_assist(slot, explicit=True)
-
         tool_stn = cur_extruder.tool_stn or 0
-        if tool_stn > 0:
+        if (tool_stn > 0
+            and not load_to_gears):
             self.logger.info(
                 f"ACE load: advancing tool_stn {tool_stn:.0f}mm to nozzle for {cur_lane.name}")
-            cur_lane.activate_toolhead_extruder()
-            afc.move_e_pos(tool_stn, cur_extruder.tool_load_speed, "tool stn")
+            self._advance_tool_stn(cur_lane, cur_extruder, slot, tool_stn)
             self._log_delta("ACE load: tool_stn to nozzle")
+
+        # Assist starts after the gear push: a feed on an assisting slot ends its assist.
+        if self._use_feed_assist(cur_lane):
+            self._start_feed_assist(slot, explicit=True)
 
         self._log_delta("ACE load transport complete")
         return True
 
-    def _push_to_gears(self, cur_lane: AFCLane, cur_extruder: Any, slot: int) -> bool:
+    def _push_to_gears(self, cur_lane: AFCLane, cur_extruder: Any, slot: int, *,
+                       gcmd: AFCGcmd) -> bool:
         """
         Feed sensor_to_gears past the toolhead sensor: fast up to the catch
         window, then the window in step with the extruder so the gears take
@@ -3044,6 +3405,7 @@ class afcACE(afcUnit):
         :param cur_lane: Lane being loaded.
         :param cur_extruder: Extruder the lane loads into.
         :param slot: 0-based ACE slot index.
+        :param gcmd: command context this load is running under, if any.
         :return bool: True once the push is done; False on a serial error
             (handled as a lane failure).
         """
@@ -3069,12 +3431,51 @@ class afcACE(afcUnit):
                 self.afc.toolhead.wait_moves()
         except Exception as e:
             self.afc.error.handle_lane_failure(cur_lane, f"ACE push to gears failed: {e}",
-                                               pause=self.afc.function.in_print())
+                                               pause=self.afc.function.in_print(), gcmd=gcmd)
             return False
         self._log_delta("ACE load: push to gears")
         return True
 
-    def lane_unloading(self, lane: AFCLane) -> None:
+    def _advance_tool_stn(self, cur_lane: AFCLane, cur_extruder: Any, slot: int,
+                          tool_stn: float) -> None:
+        """
+        Move the extruder tool_stn mm while the unit feeds the first `load_gear_push` mm
+        at the same speed.
+
+        A toolhead sensor above the extruder gears leaves the tip short of them, so the
+        extruder alone would turn on nothing. Fed alongside, the tip meets the gears while
+        the extruder turns; the unit starts a little ahead of the queued extruder move, so
+        the tip can end a few mm past tool_stn, and the unit's buffer absorbs any excess
+        once the gears bite.
+
+        :param cur_lane: Lane being loaded.
+        :param cur_extruder: Extruder the lane loads into.
+        :param slot: 0-based ACE slot index of the lane.
+        :param tool_stn: Distance in mm from the toolhead sensor to the nozzle.
+        """
+        speed = cur_extruder.tool_load_speed
+        push = min(self.load_gear_push, tool_stn)
+        if push >= 1:
+            # A feed refused while the unit is busy would leave the extruder turning on air.
+            self._wait_for_ace_ready()
+        cur_lane.activate_toolhead_extruder()
+        self.afc.move_e_pos(tool_stn, speed, "tool stn")
+        if (push < 1
+            or self._ace is None):
+            return
+        feed_speed = min(speed, self.max_feed_speed)
+        try:
+            self._ace.feed_filament(slot, push, feed_speed)
+            done = self._wait_for_feed_complete(slot, push, feed_speed)
+        except Exception as e:
+            self.logger.warning(f"ACE load: push into the extruder gears failed for "
+                                f"{cur_lane.name}: {e}")
+            return
+        if not done:
+            self.logger.warning(f"ACE load: push into the extruder gears did not complete "
+                                f"for {cur_lane.name}")
+
+    def lane_unloading(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Unload-start hook the upstream core actually calls.
 
@@ -3083,8 +3484,9 @@ class afcACE(afcUnit):
         well. Keeps the watchdog from fighting the retract on the upstream core.
 
         :param lane: Lane that is starting to unload.
+        :param gcmd: command context the led macro is run through, if any
         """
-        super().lane_unloading(lane)
+        super().lane_unloading(lane, gcmd=gcmd)
         try:
             self.prepare_unload(lane, lane.hub_obj, lane.extruder_obj)
         except Exception as e:
@@ -3093,11 +3495,11 @@ class afcACE(afcUnit):
 
     def prepare_unload(self, cur_lane: AFCLane, cur_hub: Any, cur_extruder: Any) -> None:
         """
-        Stop ACE feed assist during filament tip forming.
+        Stop ACE feed assist for the whole unload.
 
-        Assist should stop before cut/park/tip since it only conflicts with
-        the serial unwind. This prevents inadvertent assist state on resume
-        if an error during tip-forming pauses the print.
+        Assist is a blind, fixed-speed drive with no clutch between spool and
+        feed gear; every move after this point is already fully specified, so
+        assist has nothing left to help with and would only fight it.
 
         :param cur_lane: Lane being unloaded; its slot's feed assist is stopped.
         :param cur_hub: Hub object (unused here).
@@ -3108,69 +3510,6 @@ class afcACE(afcUnit):
         self._operation_active = True
         slot = self._get_slot(cur_lane.name)
         self._stop_feed_assist(slot)
-        # The rollback assist waits for _ace_unload_inner's head-only retract
-
-    # The rollback assist starts once the nozzle is within this of its target
-    _UNLOAD_ASSIST_HOT_MARGIN = 10.0
-    _UNLOAD_ASSIST_POLL = 0.2
-    _UNLOAD_ASSIST_TIMEOUT = 900.0
-
-    def _nozzle_hot(self, heater: Any) -> bool:
-        """
-        Whether the nozzle has melted the filament enough to pull it back.
-
-        :param heater: The toolhead extruder's heater.
-        :return bool: True at or near a set target temperature.
-        """
-        temp, target = heater.get_temp(self.afc.reactor.monotonic())
-        return (target > 0 and heater.can_extrude
-                and temp >= target - self._UNLOAD_ASSIST_HOT_MARGIN)
-
-    def _start_unload_assist_when_hot(self, slot: int, cur_extruder: Any) -> None:
-        """
-        Start the unload's rollback assist only once the nozzle is hot.
-
-        AFC calls lane_unloading() before it heats the extruder for the
-        unload. The ACE reeling in against filament still frozen in a cold
-        nozzle snapped it at the toolhead inlet, so wait for the heat.
-
-        :param slot: 0-based ACE slot index of the lane being unloaded.
-        :param cur_extruder: AFC extruder object of the lane.
-        """
-        try:
-            heater = cur_extruder.toolhead_extruder.get_heater()
-        except Exception:
-            heater = None
-        if heater is None or self._nozzle_hot(heater):
-            self._start_unload_assist(slot)
-            return
-        self.logger.debug(f"ACE {self.name}: rollback assist on slot {slot} waits for the nozzle to heat")
-        self._pending_unload_assist = slot
-        reactor = self.afc.reactor
-        deadline = reactor.monotonic() + self._UNLOAD_ASSIST_TIMEOUT
-
-        def poll(eventtime: float) -> float:
-            if (self._pending_unload_assist != slot or not self._operation_active
-                    or eventtime > deadline):
-                if self._pending_unload_assist == slot:
-                    self._pending_unload_assist = None
-                return reactor.NEVER
-            if not self._nozzle_hot(heater):
-                return eventtime + self._UNLOAD_ASSIST_POLL
-            self._pending_unload_assist = None
-            # Start it outside the timer: it waits on the ACE's reply.
-            reactor.register_callback(lambda et: self._start_unload_assist(slot))
-            return reactor.NEVER
-
-        reactor.register_timer(poll, reactor.monotonic() + self._UNLOAD_ASSIST_POLL)
-
-    def _start_unload_assist(self, slot: int) -> None:
-        """
-        Assist the cut and tip forming of an unload. The V1 ACE has no reverse
-        assist, so its slot stays stopped; the ACE 2 runs rollback assist.
-
-        :param slot: 0-based ACE slot index of the lane being unloaded.
-        """
 
     def finish_unload(self, lane: AFCLane) -> None:
         """
@@ -3185,7 +3524,8 @@ class afcACE(afcUnit):
         self._operation_active = False
         self._prev_states_stale = True
 
-    def _ace_unload_sequence(self, cur_lane: AFCLane, cur_extruder: Any) -> bool:
+    def _ace_unload_sequence(self, cur_lane: AFCLane, cur_extruder: Any, *,
+                             gcmd: AFCGcmd) -> bool:
         """
         ACE unload transport, ACE serial unwind back to hub.
 
@@ -3193,11 +3533,12 @@ class afcACE(afcUnit):
 
         :param cur_lane: Lane to unload.
         :param cur_extruder: Extruder the lane is synced to.
+        :param gcmd: command context this unload is running under, if any.
         :return bool: True on a successful unload transport.
         """
         self._operation_active = True
         try:
-            return self._ace_unload_inner(cur_lane, cur_extruder)
+            return self._ace_unload_inner(cur_lane, cur_extruder, gcmd=gcmd)
         finally:
             self._operation_active = False
             self._prev_states_stale = True
@@ -3213,13 +3554,14 @@ class afcACE(afcUnit):
         self._ace.unwind_filament(slot, cur_lane.short_move_dis, self.retract_speed)
         self._wait_for_feed_complete(slot, cur_lane.short_move_dis, self.retract_speed)
 
-    def _collapse_buffer(self, cur_lane: AFCLane, slot: int) -> bool:
+    def _collapse_buffer(self, cur_lane: AFCLane, slot: int, gcmd: AFCGcmd) -> bool:
         """
         Buffer ramming: unwind in short steps until the buffer reads trailing, as
         AFC's own TOOL_UNLOAD does with a lane stepper.
 
         :param cur_lane: Lane being unloaded.
         :param slot: Its ACE slot.
+        :param gcmd: command context this unload is running under, if any.
         :return bool: True once trailing; False after tool_max_unload_attempts
             (failure handled via handle_lane_failure).
         """
@@ -3236,15 +3578,18 @@ class afcACE(afcUnit):
                            f"again. Raising tool_max_unload_attempts may help.")
                 if afc.function.in_print():
                     message += "\nOnce cleared, click resume to continue printing"
-                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, message,
+                                              pause=afc.function.in_print(), gcmd=gcmd)
                 return False
             self._log_delta(f"ACE unload: retracting buffer, Try:{num_tries}")
             self._unwind_short(cur_lane, slot)
             afc.reactor.pause(afc.reactor.monotonic() + 0.5)
         return True
 
-    def _clear_toolhead_sensor(self, cur_lane: AFCLane, cur_extruder: Any, slot: int,
-                               retract_dist: float) -> bool:
+    def _clear_toolhead_sensor(
+        self, cur_lane: AFCLane, cur_extruder: Any, slot: int, retract_dist: float,
+        gcmd: AFCGcmd
+    ) -> bool:
         """
         Retract and unwind again while the toolhead sensor still sees filament,
         up to tool_max_unload_attempts, as AFC's own TOOL_UNLOAD retries. A tip
@@ -3255,6 +3600,7 @@ class afcACE(afcUnit):
         :param cur_extruder: Its extruder.
         :param slot: Its ACE slot.
         :param retract_dist: The unwind that stages the tip at the hub.
+        :param gcmd: command context this unload is running under, if any.
         :return bool: True once the sensor is clear; False when it never clears
             (failure handled via handle_lane_failure).
         """
@@ -3269,7 +3615,8 @@ class afcACE(afcUnit):
                            f"toolhead by hand.")
                 if afc.function.in_print():
                     message += "\nOnce cleared, click resume to continue printing"
-                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
             self._log_delta(f"ACE unload: toolhead sensor still sees filament, Try:{num_tries}")
             if cur_extruder.tool_stn_unload > 0:
@@ -3280,7 +3627,8 @@ class afcACE(afcUnit):
             self._wait_for_feed_complete(slot, retract_dist, self.retract_speed)
         return True
 
-    def _ace_unload_inner(self, cur_lane: AFCLane, cur_extruder: Any) -> bool:
+    def _ace_unload_inner(self, cur_lane: AFCLane, cur_extruder: Any, *,
+                          gcmd: AFCGcmd) -> bool:
         """
         ACE custom unload, filament transport only.
 
@@ -3292,6 +3640,7 @@ class afcACE(afcUnit):
         :param cur_lane: Lane to unload.
         :param cur_extruder: Extruder the lane is synced to; used for the
             tool_stn_unload retract before the serial unwind.
+        :param gcmd: command context this unload is running under, if any.
         :return bool: True once filament is staged near the hub; False on
             failure (handled via handle_lane_failure).
         """
@@ -3301,30 +3650,32 @@ class afcACE(afcUnit):
         if (not self._ace
             or not self._ace.connected):
             afc.error.handle_lane_failure(cur_lane, f"ACE not connected ({self.serial_port})",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
 
-        cur_lane.unsync_to_extruder()
+        cur_lane.unsync_to_extruder(gcmd=gcmd)
 
         hub = cur_lane.hub_obj
         bowden = (getattr(hub, 'afc_unload_bowden_length', getattr(hub, 'afc_bowden_length', 0))
                   if hub else 0)
-        # Retract the hub->toolhead distance to leave the tip staged at the hub
-        retract_dist = bowden
+        # A physical hub sensor's own hub-clear move already covers this; only
+        # add it ourselves for a virtual hub, which has no such move.
+        margin = hub.hub_clear_move_dis if (hub and hub.is_virtual_pin()) else 0
+        # Retract the full hub->toolhead distance plus hub_clear_move_dis.
+        retract_dist = bowden + margin
         try:
             self._wait_for_ace_ready()
             # Clear the tip from the gears
             self._stop_feed_assist(slot)
 
             if (cur_extruder.tool_start == "buffer"
-                and not self._collapse_buffer(cur_lane, slot)):
+                and not self._collapse_buffer(cur_lane, slot, gcmd=gcmd)):
                 return False
             head_first = max(self.unload_head_first, cur_extruder.tool_stn_unload * 0.5)
             if head_first > 0:
                 self._log_delta(f'ACE unload: head retracts {head_first:.0f}mm before the ACE pulls')
                 afc.move_e_pos(-head_first, cur_extruder.tool_unload_speed,
                                "ACE head-first unload", wait_tool=True)
-            self._start_unload_assist_when_hot(slot, cur_extruder)
             if cur_extruder.tool_stn_unload > 0:
                 self._log_delta('ACE unload: retracting tool_stn_unload (overlaps unwind)')
                 afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
@@ -3341,7 +3692,7 @@ class afcACE(afcUnit):
                     if afc.function.in_print():
                         message += "\nOnce cleared, click resume to continue printing"
                     afc.error.handle_lane_failure(cur_lane, message,
-                                                  pause=afc.function.in_print())
+                                                  pause=afc.function.in_print(), gcmd=gcmd)
                     return False
                 parked_near_switch = True
             else:
@@ -3354,11 +3705,11 @@ class afcACE(afcUnit):
             if (not parked_near_switch
                 and cur_extruder.tool_start != "buffer"
                 and not self._clear_toolhead_sensor(cur_lane, cur_extruder, slot,
-                                                    retract_dist)):
+                                                    retract_dist, gcmd=gcmd)):
                 return False
         except Exception as e:
             afc.error.handle_lane_failure(cur_lane, f"ACE unwind failed for {cur_lane.name}: {e}",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
 
         self._log_delta("ACE unwind complete")
@@ -3367,7 +3718,7 @@ class afcACE(afcUnit):
         cur_lane.loaded_to_hub = True
         self._set_toolhead_staged(cur_lane.name, False)
         self._set_parked_near_switch(cur_lane.name, parked_near_switch)
-        self.lane_tool_unloaded(cur_lane)
+        self.lane_tool_unloaded(cur_lane, gcmd=gcmd)
         self._hub_load_suppressed.add(cur_lane.name)
 
         return True
@@ -3434,6 +3785,218 @@ class afcACE(afcUnit):
             return
         success, msg, dist = self.calibrate_lane(cur_lane, 1.0, gcmd)
         gcmd.respond_info(msg)
+
+    def _hub_calibration_eligible_lanes(self) -> List[AFCLane]:
+        """
+        Lanes in this unit the calibration wizard can run on.
+
+        :return list: eligible lanes.
+        """
+        return [lane for lane in self.lanes.values()
+                if self.lane_ready_for_lane_calibration(lane)]
+
+    def _restore_hub_calibration_load_to_hub(self) -> None:
+        """
+        Restore each selected lane's load_to_hub from before it was suspended,
+        and clear the pending lane selection.
+        """
+        for lane_name, prev in self._hub_calibration_saved_lane_load_to_hub.items():
+            lane = self.afc.lanes.get(lane_name)
+            if lane is not None:
+                lane.load_to_hub = prev
+        self._hub_calibration_saved_lane_load_to_hub.clear()
+        self._pending_hub_calibration_lanes = []
+
+    def _cancel_hub_calibration_if_tool_loaded(self, gcmd: GCodeCommand) -> bool:
+        """
+        Cancel the hub calibration wizard when a lane is loaded to the toolhead.
+        An open prompt blocks unloading from the web UI, so the prompt closes,
+        the wizard's state clears the way Cancel clears it, and the error tells
+        the user to unload and start again.
+
+        :param gcmd: command that reached this wizard step
+        :return bool: True when the wizard was canceled
+        """
+        if self.afc.current is None:
+            return False
+        AFCprompt(gcmd, self.logger).p_end()
+        self._restore_hub_calibration_load_to_hub()
+        msg = (f"{self.afc.current} is loaded to the toolhead, so hub calibration was "
+               "canceled. Unload it, then start the hub calibration again.")
+        self.afc.error.AFC_error(msg, pause=False, gcmd=gcmd)
+        return True
+
+    cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT_help = (
+        "Confirm ejecting the selected lanes before hub calibration")
+    cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT_options = {
+        "UNIT": {"type": "string", "default": ""},
+        "LANE": {"type": "string", "default": ""},
+    }
+    def cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT(self, gcmd: GCodeCommand) -> None:
+        """
+        Record the lane, or all eligible lanes, to calibrate, then prompt to
+        confirm ejecting them.
+
+        Usage
+        -------
+        `AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT UNIT=<unit> LANE=<lane|all>`
+        """
+        if self._cancel_hub_calibration_if_tool_loaded(gcmd):
+            return
+        lane_name = gcmd.get('LANE', '')
+        eligible = self._hub_calibration_eligible_lanes()
+        if lane_name == 'all':
+            lanes = eligible
+        else:
+            lane = self.afc.lanes.get(lane_name)
+            lanes = [lane] if lane in eligible else []
+        if not lanes:
+            gcmd.respond_info("No valid lane selected for hub calibration")
+            return
+        self._pending_hub_calibration_lanes = [lane.name for lane in lanes]
+
+        prompt = AFCprompt(gcmd, self.logger)
+        title = f"{self.name} Hub Calibration"
+        lane_list = ", ".join(self._pending_hub_calibration_lanes)
+        text = f"{lane_list} will be ejected to begin hub calibration. Continue?"
+        footer = [
+            ("Cancel", f"AFC_ACE_CALIBRATE_HUB_CANCEL UNIT={self.name}", "warning"),
+            ("Eject and Continue", f"AFC_ACE_CALIBRATE_HUB_EJECT UNIT={self.name}", "primary"),
+        ]
+        prompt.create_custom_p(title, text, None, False, None, footer)
+
+    cmd_AFC_ACE_CALIBRATE_HUB_EJECT_help = "Eject selected lanes and prepare for hub calibration"
+    cmd_AFC_ACE_CALIBRATE_HUB_EJECT_options = {"UNIT": {"type": "string", "default": ""}}
+    def cmd_AFC_ACE_CALIBRATE_HUB_EJECT(self, gcmd: GCodeCommand) -> None:
+        """
+        Eject every selected lane and suspend their staging so a reinsert
+        doesn't re-stage them, then prompt the user to fully remove and
+        reinsert filament before running the actual calibration. Refuses if a
+        lane was loaded to the toolhead while the prompt was open, or if an
+        eject fails, reporting any lanes that already ejected either way.
+
+        Usage
+        -------
+        `AFC_ACE_CALIBRATE_HUB_EJECT UNIT=<unit>`
+        """
+        if not self._pending_hub_calibration_lanes:
+            gcmd.respond_info("No lanes selected for hub calibration")
+            return
+
+        ejected: List[str] = []
+        for lane_name in self._pending_hub_calibration_lanes:
+            lane = self.afc.lanes.get(lane_name)
+            if lane is None:
+                continue
+            if lane.tool_loaded:
+                msg = (f"{lane_name} was loaded to the toolhead while this prompt was open, "
+                       "unload it normally before calibrating its hub.")
+                if ejected:
+                    msg += (f" {', '.join(ejected)} already ejected and can be recovered "
+                           "without repeating.")
+                self._pending_hub_calibration_lanes = []
+                self.afc.error.AFC_error(msg, pause=False, gcmd=gcmd)
+                return
+            # A direct lane has no loaded_to_hub signal to say whether it's
+            # already at the gripping point, so it's ejected unconditionally.
+            if (lane.is_direct_hub()
+                or lane.loaded_to_hub):
+                # _eject_lane_inner, not _eject_lane_checked: checked's finally
+                # unconditionally clears _operation_active, which would drop
+                # another lane's own staging guard on a refused unwind here.
+                if not self._eject_lane_inner(lane, gcmd=gcmd):
+                    msg = f"Failed to eject {lane_name} for hub calibration."
+                    if ejected:
+                        msg += (f" {', '.join(ejected)} already ejected and can be recovered "
+                               "without repeating.")
+                    self._pending_hub_calibration_lanes = []
+                    self.afc.error.AFC_error(msg, pause=False, gcmd=gcmd)
+                    return
+                ejected.append(lane_name)
+
+        # A re-entered wizard keeps its original saved value instead of
+        # capturing the already-suspended one.
+        for lane_name in self._pending_hub_calibration_lanes:
+            lane = self.afc.lanes.get(lane_name)
+            if (lane is None
+                or lane_name in self._hub_calibration_saved_lane_load_to_hub):
+                continue
+            self._hub_calibration_saved_lane_load_to_hub[lane_name] = lane.load_to_hub
+            lane.load_to_hub = False
+
+        prompt = AFCprompt(gcmd, self.logger)
+        title = f"{self.name} Hub Calibration"
+        lane_list = ", ".join(self._pending_hub_calibration_lanes)
+        text = (f"Fully remove, then reinsert filament for {lane_list} until it stops. "
+               "Press Continue once done.")
+        footer = [
+            ("Cancel", f"AFC_ACE_CALIBRATE_HUB_CANCEL UNIT={self.name}", "warning"),
+            ("Continue", f"AFC_ACE_CALIBRATE_HUB_RUN UNIT={self.name}", "primary"),
+        ]
+        prompt.create_custom_p(title, text, None, False, None, footer)
+
+    cmd_AFC_ACE_CALIBRATE_HUB_RUN_help = "Run hub calibration for the selected, reinserted lanes"
+    cmd_AFC_ACE_CALIBRATE_HUB_RUN_options = {"UNIT": {"type": "string", "default": ""}}
+    def cmd_AFC_ACE_CALIBRATE_HUB_RUN(self, gcmd: GCodeCommand) -> None:
+        """
+        Run calibration for every selected lane, then clear the wizard's
+        state. Only proceeds for a selection that was actually ejected and
+        suspended. Stops at the first failure and shows the same
+        success/failure prompts the generic multi-lane calibration flow does.
+
+        Usage
+        -------
+        `AFC_ACE_CALIBRATE_HUB_RUN UNIT=<unit>`
+        """
+        if self._cancel_hub_calibration_if_tool_loaded(gcmd):
+            return
+        AFCprompt(gcmd, self.logger).p_end()
+
+        lanes = self._pending_hub_calibration_lanes
+        if not self._hub_calibration_saved_lane_load_to_hub:
+            gcmd.respond_info("No lanes have been ejected and reinserted for hub calibration")
+            return
+
+        calibrated: List[str] = []
+        try:
+            for lane_name in lanes:
+                lane = self.afc.lanes.get(lane_name)
+                if lane is None:
+                    continue
+                # A direct lane has no hub to measure dist_hub against, so it
+                # calibrates afc_bowden_length instead.
+                if (lane.is_direct_hub()
+                    or getattr(lane.hub_obj, "use_dist_hub", False)):
+                    success, msg, dist = self.calibrate_bowden(lane, self.calibration_step,
+                                                               1.0, gcmd)
+                else:
+                    success, msg, dist = self.calibrate_lane(lane, 1.0, gcmd)
+                if not success:
+                    reset_lane = lane.hub_obj.state if lane.hub_obj is not None else False
+                    self.afc.function._afc_cali_fail(
+                        cali=lane.name, dis=abs(dist), reset_lane=(dist != 0 and reset_lane),
+                        title="Hub Calibration Failed", fail_message=msg, gcmd=gcmd)
+                    return
+                calibrated.append(lane.name)
+        finally:
+            self._restore_hub_calibration_load_to_hub()
+
+        self.afc.function._afc_cali_comp(", ".join(calibrated), "Hub Calibration", "", gcmd=gcmd)
+
+    cmd_AFC_ACE_CALIBRATE_HUB_CANCEL_help = (
+        "Cancel the hub calibration wizard and clear its state")
+    cmd_AFC_ACE_CALIBRATE_HUB_CANCEL_options = {"UNIT": {"type": "string", "default": ""}}
+    def cmd_AFC_ACE_CALIBRATE_HUB_CANCEL(self, gcmd: GCodeCommand) -> None:
+        """
+        Cancel the hub calibration wizard at any step, clearing its state
+        without running calibration.
+
+        Usage
+        -------
+        `AFC_ACE_CALIBRATE_HUB_CANCEL UNIT=<unit>`
+        """
+        self._restore_hub_calibration_load_to_hub()
+        AFCprompt(gcmd, self.logger).p_end()
 
     cmd_AFC_ACE_STATUS_help = "Query ACE hardware status"
     def cmd_AFC_ACE_STATUS(self, gcmd: GCodeCommand) -> None:
@@ -4457,39 +5020,41 @@ class afcACE(afcUnit):
         ```
         """
         lane_name = gcmd.get('LANE', '')
+        # self.lanes, not self.afc.lanes: a lane valid on another ACE unit must
+        # not be accepted here.
         if (not lane_name
-            or lane_name not in self.afc.lanes):
+            or lane_name not in self.lanes):
             gcmd.respond_info("Usage: AFC_ACE_LANE_RESET LANE=<lane_name>")
             return
-        cur_lane = self.afc.lanes[lane_name]
-        self.eject_lane(cur_lane)
+        cur_lane = self.lanes[lane_name]
+        self.eject_lane(cur_lane, gcmd=gcmd)
         gcmd.respond_info(f"Lane {lane_name} reset")
 
     cmd_AFC_ACE_FEED_ASSIST_help = (
-        "Start/stop feed assist for a lane/slot (stop overrides watchdog until "
-        "started again)")
+        "Start/stop feed assist for a lane/slot, or report its tracked state "
+        "(stop overrides watchdog until started again)")
     def cmd_AFC_ACE_FEED_ASSIST(self, gcmd: GCodeCommand) -> None:
         """
-        Manually start/stop feed assist for a lane or slot.
+        Manually start/stop feed assist for a lane or slot, or report its status.
 
         ENABLE=0 stops assist and suppresses the assist watchdog for that slot
         so it stays off; ENABLE=1 (or any load/toolchange) starts assist and
-        clears the suppression. Either LANE or SLOT (0-based) is required.
+        clears the suppression. Omitting ENABLE reports the slot's current
+        tracked state without changing anything. Either LANE or SLOT (0-based)
+        is required.
 
         Usage
         -------
-        `AFC_ACE_FEED_ASSIST UNIT=<unit> ENABLE=<0|1> [LANE=<lane>] [SLOT=<n>]`
+        `AFC_ACE_FEED_ASSIST UNIT=<unit> [ENABLE=<0|1>] [LANE=<lane>] [SLOT=<n>]`
 
         Example
         -------
         ```
         AFC_ACE_FEED_ASSIST UNIT=Ace_1 LANE=lane1 ENABLE=0
+        AFC_ACE_FEED_ASSIST UNIT=Ace_1 LANE=lane1
         ```
         """
         enable = gcmd.get_int('ENABLE', None)
-        if enable is None:
-            error_str = "ENABLE is required (0 or 1)"
-            raise gcmd.error(error_str)
         lane_name = gcmd.get('LANE', None)
         slot = gcmd.get_int('SLOT', None)
         if lane_name is not None:
@@ -4500,6 +5065,11 @@ class afcACE(afcUnit):
         if slot is None:
             error_str = "LANE or SLOT is required"
             raise gcmd.error(error_str)
+        if enable is None:
+            state = "active" if slot in self._feed_assist_active else "inactive"
+            suppressed = ", suppressed" if slot in self._assist_suppressed else ""
+            gcmd.respond_info(f"Feed assist {state} on slot {slot}{suppressed}")
+            return
         if enable:
             # Stop other assisting slots first; the ACE assists one slot at a time
             # and refuses further starts with error_2.
@@ -4601,9 +5171,6 @@ class afcACE(afcUnit):
 
         :param slot: 0-based ACE slot index.
         """
-        if self._pending_unload_assist == slot:
-            # The unwind is next: the rollback assist must not start after it
-            self._pending_unload_assist = None
         if slot not in self._feed_assist_active:
             return
         if not (self._ace and self._ace.connected):
@@ -4625,6 +5192,16 @@ class afcACE(afcUnit):
             except Exception as e:
                 self.logger.error(f"Failed to stop feed assist slot {slot}: {e}")
                 return
+
+    def stop_feed_assist(self, lane: AFCLane) -> None:
+        """
+        Stops feed assist for a lane's slot, if tracked active. For recovery paths
+        (e.g. UNSET_LANE_LOADED) that correct AFC's loaded-lane state without going
+        through the normal unload sequence, which stops assist itself.
+
+        :param lane: Lane whose feed assist to stop.
+        """
+        self._stop_feed_assist(self._get_slot(lane.name))
 
     def _active_assist_lane(self) -> Optional[str]:
         """
@@ -4775,10 +5352,10 @@ class afcACE(afcUnit):
                "The spool is likely tangled or jammed at the unit. Clear the snag, then "
                "resume. Run AFC_ACE_STUCK_SPOOL_DETECTION ENABLE=0 to disable this check.")
         try:
-            self.afc.error.AFC_error(msg, pause=True)
+            self.afc.error.AFC_error(msg, pause=True, gcmd="callback")
         except Exception:
             self.logger.error(msg)
-            self.afc.run_script("PAUSE")
+            self.afc.run_script("PAUSE", gcmd="callback")
 
     cmd_AFC_ACE_STUCK_SPOOL_DETECTION_help = "Enable/disable ACE stuck spool detection"
     def cmd_AFC_ACE_STUCK_SPOOL_DETECTION(self, gcmd: GCodeCommand) -> None:
@@ -5016,6 +5593,24 @@ class afcACE(afcUnit):
                     return True
         return False
 
+    def _record_move_errors(self, hw_status: Dict[str, Any], slot_index: int,
+                            move_start: float) -> None:
+        """
+        Record a slot error from a status poll taken during a move. The error
+        can sit on a single frame, so the heartbeat's cached copy is checked
+        too once it is newer than the move.
+
+        :param hw_status: status dict from this poll's get_status call
+        :param slot_index: 0-based slot index being moved
+        :param move_start: reactor time the move's wait began
+        """
+        seen_frames = [hw_status]
+        if (self._hw_status_time or 0) > move_start:
+            seen_frames.append(self._cached_hw_status)
+        for seen in seen_frames:
+            if self._slot_in_error(seen, slot_index):
+                self._note_move_error(seen, slot_index)
+
     def _wait_for_feed_complete(self, slot_index: int, length_mm: float, speed_mm_s: float,
                                 lane: Optional[AFCLane] = None, poll_interval: float = 0.5) -> bool:
         """
@@ -5053,19 +5648,23 @@ class afcACE(afcUnit):
                 self._stop_feed_at_sensor(slot_index)
                 return True
             try:
-                if self._slot_is_moving(self._ace.get_status(timeout=2.0), slot_index):
+                st = self._ace.get_status(timeout=2.0)
+                self._record_move_errors(st, slot_index, move_start)
+                if self._slot_is_moving(st, slot_index):
                     motor_started = True
                     break
             except Exception:
                 pass
         if not motor_started:
             # A short move can start and finish between polls, so treat it as done
-            # if the unit is now idle without error; longer moves are no-starts.
+            # if the unit is now idle and no poll during the move saw an error;
+            # longer moves are no-starts.
             if expected <= 2.0:
                 try:
                     st = self._ace.get_status(timeout=2.0)
+                    self._record_move_errors(st, slot_index, move_start)
                     if (not self._slot_is_moving(st, slot_index)
-                        and not self._slot_in_error(st, slot_index)):
+                        and self._last_move_error is None):
                         self.logger.debug(f"ACE wait: slot {slot_index} short move "
                                           f"({length_mm:.0f}mm) completed before motion was "
                                           f"observed, treating as done")
@@ -5098,14 +5697,7 @@ class afcACE(afcUnit):
 
             try:
                 st = self._ace.get_status(timeout=2.0)
-                # The error can sit on a single frame; the heartbeat's copy
-                # covers one this poll missed, once it is newer than the move.
-                seen_frames = [st]
-                if (self._hw_status_time or 0) > move_start:
-                    seen_frames.append(self._cached_hw_status)
-                for seen in seen_frames:
-                    if self._slot_in_error(seen, slot_index):
-                        self._note_move_error(seen, slot_index)
+                self._record_move_errors(st, slot_index, move_start)
                 if self._slot_is_moving(st, slot_index):
                     idle_reads = 0
                 else:
@@ -5118,6 +5710,20 @@ class afcACE(afcUnit):
         self.logger.debug(f"ACE wait: timeout waiting for slot {slot_index} "
                           f"movement ({max_wait:.1f}s)")
         return False
+
+    def _retract_completed(self, slot_index: int, length_mm: float) -> bool:
+        """
+        Wait for a calibration retract and report whether it finished cleanly.
+        _wait_for_feed_complete returns True once the slot goes idle even when
+        the slot reported an error during the move, so a recorded move error
+        also counts as an incomplete retract.
+
+        :param slot_index: 0-based ACE slot index being retracted.
+        :param length_mm: Retract length in mm.
+        :return bool: True when the retract completed with no slot error.
+        """
+        return (self._wait_for_feed_complete(slot_index, length_mm, self.retract_speed)
+                and self._last_move_error is None)
 
     def _smart_load_retry(self, cur_lane: AFCLane, slot: int, feed_dist: float,
                           max_retries: int = 3) -> bool:
@@ -5151,7 +5757,9 @@ class afcACE(afcUnit):
         Calibrate dist_hub by incrementally feeding until the hub sensor
         triggers; the first-detection distance is the measurement.
 
-        Requires a physical hub sensor; rewrites dist_hub to config on success.
+        Requires a physical hub sensor and a lane that is not staged, since the
+        feed is measured from where the unit grips the filament; rewrites dist_hub
+        to config on success.
 
         :param cur_lane: Lane to calibrate.
         :return tuple: (success, message, measured_distance).
@@ -5168,6 +5776,11 @@ class afcACE(afcUnit):
 
         if hub.state:
             return False, "Hub sensor already triggered, clear the hub first", 0
+
+        if cur_lane.loaded_to_hub:
+            return False, (f"{cur_lane.name} is staged at the hub, eject it first with "
+                           f"LANE_UNLOAD LANE={cur_lane.name} so dist_hub is measured from "
+                           "where the unit grips the filament"), 0
 
         max_distance = 4000
         step = self.calibration_step
@@ -5208,22 +5821,62 @@ class afcACE(afcUnit):
         distance = coarse_fed
         self.logger.info(f"ACE hub calibrate: trigger at {distance:.1f}mm")
 
-        retract_dist = max(distance - 50, 0)
-        if retract_dist > 0:
+        # The commanded feed's first stage_initial_dist mm is dead travel taking
+        # up gripping slack before the filament actually starts toward the hub,
+        # so the real measured distance is net of that.
+        measured = max(distance - self.stage_initial_dist, 0.0)
+
+        margin = hub.hub_clear_move_dis
+        new_dist = round(measured - margin, 2)
+        if new_dist <= 0:
+            # Retract all the way back to where the measurement started, so a
+            # repeat run or a bowden calibration of this unstaged lane measures
+            # from the same point.
+            retract_ok = False
             try:
                 self._wait_for_ace_ready()
-                self._ace.unwind_filament(slot, retract_dist, self.retract_speed)
-                self._wait_for_feed_complete(slot, retract_dist, self.retract_speed)
+                self._ace.unwind_filament(slot, distance, self.retract_speed)
+                retract_ok = self._retract_completed(slot, distance)
+            except Exception as e:
+                self.logger.error(f"ACE hub calibrate: retract failed: {e}")
+            msg = (f"Hub sensor triggered at {measured:.1f}mm, which is not past the hub's "
+                   f"hub_clear_move_dis of {margin}mm. dist_hub was not changed.")
+            # An unconfirmed return leaves filament at the hub, so report the fed
+            # distance: a zero distance hides the Reset button.
+            return False, msg, measured if retract_ok else distance
+
+        old_dist = cur_lane.dist_hub
+
+        # Calibration succeeded, so there's no need to undo the full move: just
+        # retract clear of the hub sensor instead of all the way back to start.
+        # Retract before saving, so a failed config write can't leave filament
+        # on the hub sensor.
+        retract_ok = True
+        if margin:
+            retract_ok = False
+            try:
+                self._wait_for_ace_ready()
+                self._ace.unwind_filament(slot, margin, self.retract_speed)
+                retract_ok = self._retract_completed(slot, margin)
             except Exception as e:
                 self.logger.error(f"ACE hub calibrate: retract failed: {e}")
 
-        old_dist = cur_lane.dist_hub
-        new_dist = round(distance, 2)
-        cal_msg = f'\n dist_hub: New: {new_dist} Old: {old_dist}'
-        cur_lane.dist_hub = new_dist
-        self.afc.function.ConfigRewrite(cur_lane.fullname, "dist_hub", new_dist, cal_msg)
+        if not retract_ok:
+            msg = (f"Measured dist_hub {new_dist}mm (now {old_dist}mm), but the hub sensor is "
+                   f"still triggered after the {margin}mm retract, so it was not saved. Clear "
+                   "the hub before calibrating another lane.")
+            return False, msg, new_dist
 
-        return True, f"dist_hub calibration: {new_dist}mm (was {old_dist}mm)", new_dist
+        cal_msg = f'\n dist_hub: New: {new_dist} Old: {old_dist}'
+        self.afc.function.ConfigRewrite(cur_lane.fullname, "dist_hub", new_dist, cal_msg)
+        cur_lane.dist_hub = new_dist
+
+        if margin:
+            msg = (f"dist_hub calibration: {new_dist}mm, hub sensor at {measured:.1f}mm less "
+                   f"{margin}mm hub_clear_move_dis (was {old_dist}mm)")
+        else:
+            msg = f"dist_hub calibration: {new_dist}mm (was {old_dist}mm)"
+        return True, msg, new_dist
 
     # RFID / Spoolman helpers
     def _sync_inventory(self) -> None:
@@ -5342,8 +5995,11 @@ class afcACE(afcUnit):
         if 0 <= slot < self.SLOTS_PER_UNIT:
             self._slot_inventory[slot]["material"] = ""
             self._slot_inventory[slot]["color"] = [0, 0, 0]
-            # Defensively drop any per-spool UID so a removed spool's can't linger.
+            # Drop any per-spool identity too, so a removed spool can't still
+            # read as loaded elsewhere.
             self._slot_inventory[slot].pop("uid", None)
+            self._slot_inventory[slot].pop("rfid", None)
+            self._slot_inventory[slot].pop("sku", None)
 
     def _reader_sibling_slot(self, slot: int) -> Optional[int]:
         """
@@ -5381,7 +6037,8 @@ class afcACE(afcUnit):
 
     def _sync_slot_loaded_state(self) -> None:
         """
-        Sync ACE slot status to lane load/prep state at startup.
+        Sync ACE slot status to lane load/prep state at startup. A slot whose
+        status was never read keeps the lane's saved state.
         """
         if (self._ace is None
             or not self._ace.connected):
@@ -5390,11 +6047,15 @@ class afcACE(afcUnit):
             slot = self._get_slot(lane.name)
             if 0 <= slot < self.SLOTS_PER_UNIT:
                 slot_info = self._slot_inventory[slot]
-                slot_loaded = bool(slot_info and slot_info.get("status", "") == "ready")
-                lane.prep_state = slot_loaded
-                if not slot_loaded:
-                    lane.loaded_to_hub = False
-                    self._set_hub_state(lane, False)
+                # No status means the initial get_status went unanswered, which says
+                # nothing about the slot, so leave the lane's saved state alone.
+                slot_status = slot_info.get("status", "") if slot_info else ""
+                if slot_status:
+                    slot_loaded = slot_status == "ready"
+                    lane.prep_state = slot_loaded
+                    if not slot_loaded:
+                        lane.loaded_to_hub = False
+                        self._set_hub_state(lane, False)
 
                 # Only a firmware tag read fills the inventory with tag values.
                 if not self._uses_firmware_rfid:
@@ -5772,7 +6433,8 @@ class ACEConnection:
 
     def __init__(self, reactor: Reactor, serial_port: str, logger: Optional[Any] = None,
                  baud_rate: int = DEFAULT_BAUD, ace_index: int = 1,
-                 ace_uid: Optional[Tuple[int, int, int]] = None) -> None:
+                 ace_uid: Optional[Tuple[int, int, int]] = None,
+                 debug: bool = False) -> None:
         """
         Initialize the serial connection state (no port is opened yet).
 
@@ -5785,6 +6447,7 @@ class ACEConnection:
         :param ace_index: When serial_port is 'auto', bind to the unit whose
             get_info id equals this (1-based, cable order).
         :param ace_uid: optional STM32 UID pin (ACE2 only)
+        :param debug: True disables the routine heartbeat polls' log quieting.
         """
         # 'auto' resolves to a real tty on every connect via the unit's
         # firmware id; _resolved_port holds the last-resolved path for logs.
@@ -5792,6 +6455,7 @@ class ACEConnection:
         self._ace_index = ace_index
         # Optional per-box pin (ACE2 only: the STM32 UID tuple from discover).
         self._ace_uid = ace_uid
+        self._debug = debug
         self._resolved_port: Optional[str] = None
         self._reactor = reactor
         self._serial_port = serial_port
@@ -5813,6 +6477,10 @@ class ACEConnection:
         # Async request IDs we've sent, whose replies go to status_callback.
         # Bounded so lost responses can't grow it forever.
         self._async_ids: collections.deque[int] = collections.deque(maxlen=256)
+        # Request ids sent with quiet=True, see send_command_async.
+        self._quiet_async_ids: set[int] = set()
+        self._quiet_request_methods: Dict[int, str] = {}
+        self._quiet_last_payload: Dict[Optional[str], Any] = {}
 
         self._read_buffer = b''
 
@@ -5978,6 +6646,9 @@ class ACEConnection:
         self._pending.clear()
         self._pending_cmd.clear()
         self._async_ids.clear()
+        self._quiet_async_ids.clear()
+        self._quiet_request_methods.clear()
+        self._quiet_last_payload.clear()
         self._read_buffer = b''
 
         if was_connected:
@@ -6156,12 +6827,14 @@ class ACEConnection:
 
         return result
 
-    def send_command_async(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
+    def send_command_async(self, method: str, params: Optional[Dict[str, Any]] = None,
+                           quiet: bool = False) -> None:
         """
         Send a JSON-RPC command without waiting for a response.
 
         :param method: ACE protocol method name.
         :param params: Optional params dict for the request.
+        :param quiet: True for a routine heartbeat poll, see `_maybe_log_rx`.
         """
         if (not self._connected
             or self._serial is None):
@@ -6169,7 +6842,14 @@ class ACEConnection:
 
         request_id = self._next_request_id
         self._next_request_id += 1
+        if len(self._async_ids) == self._async_ids.maxlen:
+            evicted_id = self._async_ids[0]
+            self._quiet_async_ids.discard(evicted_id)
+            self._quiet_request_methods.pop(evicted_id, None)
         self._async_ids.append(request_id)
+        if quiet:
+            self._quiet_async_ids.add(request_id)
+            self._quiet_request_methods[request_id] = method
 
         request = {"id": request_id, "method": method}
         if params is not None:
@@ -6188,7 +6868,8 @@ class ACEConnection:
             self.reconnect()
             return
 
-        self._logger.debug(f"ACE TX (async): {request}")
+        if debug_enabled(self._logger) and (not quiet or self._debug):
+            self._logger.debug(f"ACE TX (async): {request}")
 
     # Heartbeat
     def _start_heartbeat(self) -> None:
@@ -6229,7 +6910,7 @@ class ACEConnection:
             return self._reactor.NEVER
 
         try:
-            self.send_command_async("get_status")
+            self.send_command_async("get_status", quiet=True)
         except Exception:
             pass
 
@@ -6348,6 +7029,40 @@ class ACEConnection:
     # Maximum sane payload size to reject false headers with garbage lengths
     _MAX_PAYLOAD = 8192
 
+    # Quiet methods that never log even on change: get_temp drifts continuously.
+    _NEVER_LOG_QUIET_METHODS = frozenset({"get_temp"})
+
+    # result fields ignored only for the change comparison, not from what's logged.
+    _NOISY_RESULT_FIELDS = frozenset({"temp", "humidity"})
+
+    def _maybe_log_rx(self, response: Dict[str, Any], prefix: str) -> None:
+        """
+        Log an RX debug line, shared by the V1 and ACE2 frame parsers.
+
+        A quiet reply only logs when its payload changed from the last one
+        logged for that method, ignoring `_NOISY_RESULT_FIELDS`. debug=True
+        or a non-quiet reply always logs.
+
+        :param response: Decoded response dict, as received on the wire.
+        :param prefix: Log line prefix ("ACE" or "ACE2").
+        """
+        response_id = response.get("id")
+        if (self._debug
+            or response_id not in self._quiet_async_ids):
+            self._logger.debug(f"{prefix} RX: {response}")
+            return
+        method = self._quiet_request_methods.get(response_id)
+        if method in self._NEVER_LOG_QUIET_METHODS:
+            return
+        payload = {k: v for k, v in response.items() if k != "id"}
+        result = payload.get("result")
+        if isinstance(result, dict):
+            payload["result"] = {k: v for k, v in result.items()
+                                 if k not in self._NOISY_RESULT_FIELDS}
+        if payload != self._quiet_last_payload.get(method):
+            self._logger.debug(f"{prefix} RX: {response}")
+            self._quiet_last_payload[method] = payload
+
     def _parse_frames(self) -> None:
         """
         Extract and process complete frames from the read buffer.
@@ -6406,7 +7121,7 @@ class ACEConnection:
                 continue
 
             if debug_enabled(self._logger):
-                self._logger.debug(f"ACE RX: {response}")
+                self._maybe_log_rx(response, "ACE")
             self._handle_response(response)
 
     def _response_matches_pending(self, response_id: Any, response: Dict[str, Any]) -> bool:
@@ -6467,6 +7182,8 @@ class ACEConnection:
             is_async = True
         except ValueError:
             is_async = False
+        self._quiet_async_ids.discard(response_id)
+        self._quiet_request_methods.pop(response_id, None)
 
         # Only replies not matching an async request count as unsolicited, or
         # heartbeat replies would trip the health check on a healthy link.

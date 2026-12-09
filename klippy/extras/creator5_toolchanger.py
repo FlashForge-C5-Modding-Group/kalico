@@ -1915,7 +1915,7 @@ class Creator5Toolchanger:
                 and extruder_obj.is_standalone()):
             lane = extruder_obj.lanes.get(extruder_obj.lane_loaded)
             if lane is not None:
-                lane.set_tool_unloaded(normal_toolchange=True)
+                lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd or "sub_command")
 
     def cmd_set_pressure_advance(self, gcmd):
         # Slicers using Klipper's "Klipper" gcode flavor commonly emit a
@@ -2185,7 +2185,7 @@ class Creator5Toolchanger:
         lane = self._afc_lane(afc, name)
         if lane is None or afc.current is None:
             afc.error.AFC_error('T%d wheel failure: AFC active lane is unknown'
-                                % tool)
+                                % tool, gcmd=gcmd)
             return
         if afc.current != lane.name:
             # A docked tool is not the printing tool. Its encoder must not
@@ -2195,13 +2195,13 @@ class Creator5Toolchanger:
             attached = self.attached_tool_from_pins()
         except Exception as exc:
             afc.error.AFC_error('T%d wheel failure: mount sensors invalid: %s'
-                                % (tool, exc))
+                                % (tool, exc), gcmd=gcmd)
             return
         if (attached != tool or lane.extruder_obj.creator5_tool_index != tool
                 or not lane._is_normal_printing_state()):
             afc.error.AFC_error(
                 'T%d wheel failure: active tool state is inconsistent; '
-                'print paused' % tool)
+                'print paused' % tool, gcmd=gcmd)
             return
         # The presence switch owns runout and infinite spool, but it is
         # debounced (debounce_delay, 10 s on a Creator 5) while the wheel
@@ -2218,7 +2218,7 @@ class Creator5Toolchanger:
         afc.error.AFC_error(
             'E0163: Paused. T%d clog detected: filament is present but the '
             'wheel stopped moving. Clear the filament path before resuming.'
-            % tool)
+            % tool, gcmd=gcmd)
 
     def _tool_start_present(self, extruder):
         """The presence switch's raw state, ahead of its debounce."""
@@ -2252,7 +2252,7 @@ class Creator5Toolchanger:
         position_saved = afc.position_saved
         afc.error.reset_failure()
         afc.position_saved = position_saved
-        lane._perform_creator5_infinite_runout(replacement, target_temp=temp)
+        lane._perform_creator5_infinite_runout(replacement, target_temp=temp, gcmd=gcmd)
         if afc.error_state:
             return
         # PAUSE marked the print paused; the switch resumed it directly.
