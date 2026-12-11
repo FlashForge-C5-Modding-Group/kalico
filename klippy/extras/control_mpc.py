@@ -3,6 +3,9 @@ import math
 
 AMBIENT_TEMP = 25.0
 PIN_MIN_TIME = 0.100
+# Heater output must stay clipped (off or full) this long before ambient
+# learning pauses, so brief clips from sensor noise cannot bias it.
+AMBIENT_CLIP_TIME = 1.0
 
 FILAMENT_TEMP_SRC_AMBIENT = "ambient"
 FILAMENT_TEMP_SRC_FIXED = "fixed"
@@ -24,6 +27,7 @@ class ControlMPC:
         self.state_ambient_temp = AMBIENT_TEMP
 
         self.last_power = 0.0
+        self.clipped_time = 0.0
         self.last_loss_ambient = 0.0
         self.last_loss_filament = 0.0
         self.last_time = 0.0
@@ -267,9 +271,13 @@ class ControlMPC:
             if temp != 0.0:
                 self.state_ambient_temp = temp
                 self.want_ambient_refresh = False
-        if (self.last_power > 0 and self.last_power < 1.0) or abs(
-            expected_block_dT + adjustment_dT
-        ) < self.const_steady_state_rate * dt:
+        # Learn ambient unless the heater output has stayed clipped, as in
+        # heat-up and cool-down, and the block temperature is not steady.
+        if (
+            self.clipped_time <= AMBIENT_CLIP_TIME
+            or abs(expected_block_dT + adjustment_dT)
+            < self.const_steady_state_rate * dt
+        ):
             if adjustment_dT > 0.0:
                 ambient_delta = max(
                     adjustment_dT, self.const_min_ambient_change * dt
@@ -333,6 +341,10 @@ class ControlMPC:
         #     extrude_speed_next,
         # )
 
+        if 0.0 < power < self.heater_max_power:
+            self.clipped_time = 0.0
+        else:
+            self.clipped_time += dt
         self.last_power = power
         self.last_loss_ambient = loss_ambient
         self.last_loss_filament = loss_filament
@@ -417,6 +429,14 @@ class MpcCalibrate:
                 use_analytic,
             )
             logging.info("First pass: %s", first_res)
+
+            for key in (
+                "block_heat_capacity",
+                "sensor_responsiveness",
+                "ambient_transfer",
+            ):
+                if not math.isfinite(first_res[key]) or first_res[key] <= 0.0:
+                    raise gcmd.error("Invalid MPC calibration fit: %s" % key)
 
             profile = dict(self.orig_control.profile)
             for key in [
@@ -683,13 +703,13 @@ class MpcCalibrate:
         return total_energy / total_time
 
     def fastest_rate(self, samples):
-        best = [-1, 0, 0]
+        best = [0, 0, -1]
         base_t = samples[0][0]
         for idx in range(2, len(samples)):
             dT = samples[idx][1] - samples[idx - 2][1]
             dt = samples[idx][0] - samples[idx - 2][0]
             rate = dT / dt
-            if rate > best[0]:
+            if rate > best[2]:
                 sample = samples[idx - 1]
                 best = [sample[0] - base_t, sample[1], rate]
         return best
@@ -744,13 +764,22 @@ class MpcCalibrate:
             or block_heat_capacity < 0
             or sensor_responsiveness < 0
         ):
-            fastest_rate = self.fastest_rate(samples)
+            # Differential tuning uses the full heat-up, with time measured
+            # from its start (not from the asymptotic fitting threshold).
+            fastest_rate = self.fastest_rate(all_samples)
+            if fastest_rate[2] <= 0.0:
+                raise self.printer.command_error(
+                    "Invalid differential MPC fit: no positive heating rate"
+                )
             block_heat_capacity = heater_power / fastest_rate[2]
-            sensor_responsiveness = fastest_rate[2] / (
-                fastest_rate[2] * fastest_rate[0]
-                + ambient_temp
-                - fastest_rate[0]
+            sensor_lag_delta = (
+                fastest_rate[2] * fastest_rate[0] + start_temp - fastest_rate[1]
             )
+            if sensor_lag_delta <= 0.0:
+                raise self.printer.command_error(
+                    "Invalid differential MPC fit: no positive sensor lag"
+                )
+            sensor_responsiveness = fastest_rate[2] / sensor_lag_delta
 
         heat_time = all_samples[-1][0] - all_samples[0][0]
         post_block_temp = asymp_T + (start_temp - asymp_T) * math.exp(
