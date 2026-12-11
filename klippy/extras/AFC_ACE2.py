@@ -110,6 +110,16 @@ class Cmd:
     #   reader-power arg = (reader_index<<16) | on   (on=1 power, 0 off) -> {} ack
     # reader_index is the physical slot >> 1 (2 readers cover 4 slots).
     MFRC522_READER_POWER = 0x52
+    # Opcode 72 (MOTOR_MOVE in the factory firmware's table) is really "set
+    # actuators": field 1 is a bitmask of outputs, field 2 the state. Bits 1, 2,
+    # 4 and 8 are the four lane LEDs (lanes 1-4); 1 lights one. The factory
+    # firmware never drives those LEDs itself (they come up on at power-on), so
+    # the host sets them to show which slots hold filament, as Anycubic's
+    # printers do.
+    SET_ACTUATOR = 72
+
+# SET_ACTUATOR bit for each slot's LED (slot 0 -> lane 1).
+SLOT_LED_BITS = (1, 2, 4, 8)
 
 SLOT_STATES = {0: 'ready', 1: 'feeding', 2: 'rollback', 3: 'assisting', 4: 'rollback_assisting',
                5: 'preloading', 6: 'upgrading', 129: 'feed_error', 130: 'rollback_error',
@@ -419,6 +429,10 @@ def method_to_v2(method: str, params: Optional[Dict[str, Any]]) -> Tuple[int, by
         return Cmd.SET_MATERIAL_NAME, pb_uint32(1, slot) + pb_string(2, name)
     if method in ('get_sensor_state', 'get_key_state'):
         return Cmd.GET_SENSOR_STATE, b''
+    if method == 'set_slot_leds':
+        mask = int(params.get('mask', 0)) & 0xF
+        on = 1 if params.get('on') else 0
+        return Cmd.SET_ACTUATOR, pb_uint32(1, mask) + pb_uint32(2, on)
     if method == 'raw':
         cmd_id = int(params.get('cmd', 0))
         hex_payload = params.get('hex', '') or ''
@@ -1171,6 +1185,16 @@ class ACE2Connection(ACEConnection):
         for slot in range(self.slot_count):
             self.send_command_async("set_rfid_enable", {"index": slot, "enable": enable})
 
+    def set_slot_leds(self, mask: int, on: bool) -> None:
+        """
+        Light (on) or darken the lane LEDs in `mask` (SLOT_LED_BITS), fire-and-forget.
+
+        :param mask: bitmask of SLOT_LED_BITS
+        :param on: True to light them
+        """
+        if mask:
+            self.send_command_async("set_slot_leds", {"mask": mask, "on": on}, quiet=True)
+
 class afcACE2(afcACE):
     """Anycubic ACE 2 Pro AFC unit. Reuses all of afcACE's AFC integration
     (load/unload, feed assist, RFID->Spoolman, dryer, diagnostics) and only
@@ -1235,6 +1259,11 @@ class afcACE2(afcACE):
                 f"feed_check_length / {ACE2_ENCODER_SCALE:.4f}).")
             raise config.error(error_str)
         self._stuck_detection = config.getboolean("stuck_spool_detection", True)
+        # Lane LEDs follow the slots: lit where filament is in, dark where it
+        # isn't, as on Anycubic's printers. Off leaves the factory firmware's
+        # all-on.
+        self.slot_leds = config.getboolean("slot_leds", True)
+        self._slot_leds_shown: Optional[Tuple[bool, ...]] = None
         # Staging: skip_factory_autostage turns the factory identify off on
         # every slot.  AFC then stages an insert itself, stage_initial_dist mm into the unit
         # plus dist_hub.
@@ -1297,6 +1326,50 @@ class afcACE2(afcACE):
         except Exception as e:
             self.logger.warning(
                 f"ACE2 {self.name}: factory identify {state} failed (non-fatal): {e}")
+        # A reset brings every LED back on: show the slots again.
+        self._slot_leds_shown = None
+
+    def _sync_slot_states(self, hw_status: Dict[str, Any], gcmd: Any) -> None:
+        """
+        afcACE's slot sync, then the lane LEDs set to the slots' filament.
+
+        :param hw_status: decoded GET_STATUS dict with the per-slot `slots` list
+        :param gcmd: command context the sync runs through
+        """
+        super()._sync_slot_states(hw_status, gcmd)
+        self._update_slot_leds(hw_status)
+
+    def _update_slot_leds(self, hw_status: Dict[str, Any]) -> None:
+        """
+        Light the LED of each slot holding filament and darken the others,
+        sending only what changed since the last status.
+
+        :param hw_status: decoded GET_STATUS dict with the per-slot `slots` list
+        """
+        if not self.slot_leds or self._ace is None:
+            return
+        slots = hw_status.get("slots")
+        if not isinstance(slots, list) or len(slots) < len(SLOT_LED_BITS):
+            return
+        want = tuple(isinstance(s, dict) and s.get("status") == "ready"
+                     for s in slots[:len(SLOT_LED_BITS)])
+        shown = self._slot_leds_shown
+        on = off = 0
+        for i, lit in enumerate(want):
+            if shown is None or shown[i] != lit:
+                if lit:
+                    on |= SLOT_LED_BITS[i]
+                else:
+                    off |= SLOT_LED_BITS[i]
+        if not on and not off:
+            return
+        try:
+            self._ace.set_slot_leds(on, True)
+            self._ace.set_slot_leds(off, False)
+        except Exception as e:
+            self.logger.debug(f"ACE2 {self.name}: slot LEDs not set: {e}")
+            return
+        self._slot_leds_shown = want
 
     # ACE2 slot states that mean the encoder/odometer disagrees with the
     # commanded motor move, a real upstream jam, tangle, slip, or motor fault.
