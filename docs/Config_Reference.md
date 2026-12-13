@@ -4095,6 +4095,47 @@ control: curve
 #   This parameter is deprecated and should no longer be used.
 ```
 
+### [c5_board_fans]
+
+On OpenCreator, this section manages the Creator 5 mainboard and power
+supply fans. Its optional carriage fan governor uses the same one-second
+timer. Add the following options to the existing section to enable it:
+
+```ini
+[c5_board_fans]
+toolhead_enabled: True
+#toolhead_on_temp: 70
+#toolhead_max_temp: 85
+#toolhead_hysteresis: 5
+#toolhead_min_speed: 0.5
+```
+
+`toolhead_enabled` defaults to `False`. Enabling it requires
+`[fan_generic fanM106]` for the shared carriage blower (eBoard PB5 on
+OpenCreator) and `[temperature_sensor toolhead_mcu]` for the eBoard's
+internal MCU temperature. The blower must provide airflow to the
+electronics as well as the part. The MCU reading is a proxy for board
+heating. The four logical extruders share a single TMC2209, whose junction
+temperature can be substantially higher than the MCU reading.
+
+At `toolhead_on_temp`, the minimum request starts at `toolhead_min_speed`
+and increases linearly to 100% at `toolhead_max_temp`. On cooldown it
+releases at `toolhead_on_temp - toolhead_hysteresis`. The fan uses the
+higher of the minimum and the most recent G-code or template request.
+This applies during print cleanup and idle while Klipper is ready.
+The mainboard and power supply fan calibration hold does not apply to
+the carriage fan.
+
+A missing, invalid or at least three-second-old sample requests full
+speed until valid readings resume, provided the MCU can still accept fan
+commands. The governor uses the normal fan shutdown settings if Klipper
+or the MCU shuts down. These initial thresholds have not been validated
+under a sustained heated print.
+
+`C5_BOARD_FANS` shows the MCU temperature and current minimum. The
+generic fan's `speed` still reports the requested speed for callers that
+save and restore it. Its `power` reports the applied PWM duty.
+
 ### [fan_generic]
 
 Manually controlled fan (one may define any number of sections with a

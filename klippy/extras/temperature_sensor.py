@@ -23,10 +23,13 @@ class PrinterSensorGeneric:
         self.sensor.setup_callback(self.temperature_callback)
         pheaters.register_sensor(config, self)
         self.last_temp = 0.0
+        self.last_sample_time = None
+        self.reactor = self.printer.get_reactor()
         self.measured_min = 99999999.0
         self.measured_max = 0.0
 
     def temperature_callback(self, read_time, temp):
+        self.last_sample_time = self.reactor.monotonic()
         self.last_temp = temp
         if temp:
             self.measured_min = min(self.measured_min, temp)
@@ -34,6 +37,10 @@ class PrinterSensorGeneric:
 
     def get_temp(self, eventtime):
         return self.last_temp, 0.0
+
+    def get_sample(self):
+        # Use host monotonic time so consumers can detect stale samples.
+        return self.last_sample_time, self.last_temp
 
     def stats(self, eventtime):
         return False, "%s: temp=%.1f" % (self.name, self.last_temp)

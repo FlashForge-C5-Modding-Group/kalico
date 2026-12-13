@@ -10,7 +10,7 @@ class Fan:
     def __init__(self, config, default_shutdown_speed=0.0):
         self.printer = config.get_printer()
         self.last_fan_value = self.last_req_value = 0.0
-        self.last_pwm_value = 0.0
+        self.last_pwm_value = self.speed_floor = 0.0
         # Read config
         self.kick_start_time = config.getfloat(
             "kick_start_time", 0.1, minval=0.0
@@ -94,11 +94,13 @@ class Fan:
         return self.mcu_fan.get_mcu()
 
     def _apply_speed(self, print_time, value):
+        if value is not None:
+            self.last_req_value = min(value, 1.0)
+        value = max(self.last_req_value, self.speed_floor)
         if value == self.last_fan_value:
             return "discard", 0.0
         if value > 0:
             # Scale value between min_power and max_power
-            value = min(value, 1.0)
             pwm_value = (
                 value * (self.max_power - self.min_power) + self.min_power
             )
@@ -116,15 +118,13 @@ class Fan:
             and (not self.last_fan_value or value - self.last_fan_value > 0.5)
         ):
             # Run fan at full speed for specified kick_start_time
-            self.last_req_value = value
-
             self.last_fan_value = 1.0
             self.last_pwm_value = self.max_power
 
             self.mcu_fan.set_pwm(print_time, self.max_power)
 
             return "delay", self.kick_start_time
-        self.last_fan_value = self.last_req_value = value
+        self.last_fan_value = value
         self.last_pwm_value = pwm_value
         self.mcu_fan.set_pwm(print_time, pwm_value)
 
@@ -134,7 +134,14 @@ class Fan:
     def set_speed_from_command(self, value):
         self.gcrq.queue_gcode_request(value)
 
+    def set_speed_floor(self, value):
+        if value != self.speed_floor:
+            self.speed_floor = value
+            # Reapply the latest request without overwriting it.
+            self.gcrq.send_async_request(None)
+
     def _handle_request_restart(self, print_time):
+        self.speed_floor = 0.0
         self.set_speed(0.0, print_time)
 
     def _handle_ready(self):
