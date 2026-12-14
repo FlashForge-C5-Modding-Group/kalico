@@ -40,6 +40,9 @@ except: raise error("Error when trying to import AFC_utils.ERROR_STR\n{trace}".f
 try: from extras.AFC_utils import add_filament_switch, VirtualFilamentSensor, PollingEndstopWrapper
 except: raise error(ERROR_STR.format(import_lib="AFC_utils", trace=traceback.format_exc()))
 
+try: from extras.filament_switch_sensor import RunoutHelper
+except: raise error(ERROR_STR.format(import_lib="filament_switch_sensor", trace=traceback.format_exc()))
+
 try: from extras.AFC_lane import AFCLane, AFCU1Lane
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
 
@@ -263,6 +266,31 @@ class AFCExtruder:
         self.enable_runout              = config.getboolean("enable_tool_runout",       self.afc.enable_tool_runout)
         self.enable_runout_in_bypass    = config.getboolean("enable_runout_in_bypass", self.afc.enable_runout_in_bypass)
         self.debounce_delay             = config.getfloat("debounce_delay",             self.afc.debounce_delay)
+        # Creator 5: keep printing on the filament between the tool_start sensor and the nozzle,
+        # leaving runout_remaining_length after C5_FILAMENT_RUNOUT's retract. Used only while the
+        # runout_delay switch is on (creator5_toolchanger); the delay is
+        # runout_sensor_to_nozzle_distance + that retract - runout_remaining_length.
+        # Defaults for a Creator 5 tool: T1 left about 150 mm after 572 mm of extrusion and the
+        # 100 mm retract, so the path is 572 + 150 - 100 = 622 mm; 130 mm is left to pull out.
+        creator5_tool = config.get("creator5_tool_index", None) is not None
+        self.runout_sensor_to_nozzle_distance = config.getfloat(
+            "runout_sensor_to_nozzle_distance", 622. if creator5_tool else 0., minval=0.)
+        self.runout_remaining_length = config.getfloat(
+            "runout_remaining_length", 130. if creator5_tool else 0., minval=0.)
+        # Debounce while the delay is on: the distance only counts from the debounced
+        # sensor change, so a long debounce would add its own extrusion on top.
+        self.runout_debounce_delay = config.getfloat("runout_debounce_delay", 0.1, minval=0.)
+        self.runout_distance = 0.
+        if self.runout_sensor_to_nozzle_distance > 0:
+            macro = "gcode_macro C5_FILAMENT_RUNOUT"
+            retract = (config.getsection(macro).getfloat("variable_retract_length", 0., minval=0.)
+                       if config.has_section(macro) else 0.)
+            path = self.runout_sensor_to_nozzle_distance + retract
+            if self.runout_remaining_length >= path:
+                raise config.error("runout_remaining_length must be smaller than "
+                                   "runout_sensor_to_nozzle_distance plus the runout retract")
+            self.runout_distance = path - self.runout_remaining_length
+        self.creator5_runout_delay = False
         self.deadband                   = config.getfloat("deadband", 2)                                                # Deadband for extruder heater, default is 2 degrees Celsius
         self.toolchange_temp_drop: float = config.getfloat("toolchange_temp_drop",    self.afc.toolchange_temp_drop)  # Degrees to drop this extruder's temperature after it is the old extruder in a toolchange. Overrides global toolchange_temp_drop in AFC.cfg
 
@@ -350,7 +378,16 @@ class AFCExtruder:
             else:
                 self.fila_tool_start, self.debounce_button_start = add_filament_switch(f"{self.name}_tool_start", self.tool_start, self.printer,
                                                                                     self.enable_sensors_in_gui, self.handle_start_runout, self.enable_runout,
-                                                                                    self.debounce_delay )
+                                                                                    self.debounce_delay,
+                                                                                    self.runout_distance)
+                if self.runout_distance > 0:
+                    helper = self.fila_tool_start.runout_helper
+                    # Off until the runout_delay switch turns it on (set_creator5_runout_delay)
+                    helper.runout_distance = 0.
+                    # Count this tool's own extruder: a tool change during the delay must not
+                    # add another tool's filament to this tool's runout.
+                    self.fila_tool_start.get_extruder_pos = self._creator5_sensor_extruder_pos
+                    helper._pause_after_distance = self._creator5_pause_after_distance
                 buttons.register_buttons([self.tool_start], self.tool_start_callback)
         elif self.filament_sensor_name is not None:
             filament_motion_name = f"filament_motion_sensor {self.filament_sensor_name}"
@@ -634,9 +671,46 @@ class AFCExtruder:
         :param eventtime: Event time from the button press
         """
         runout_helper = self.fila_tool_start.runout_helper
+        if self.creator5_runout_delay and not runout_helper.filament_present:
+            self.logger.info("T%d filament runout: %.0f mm extruded since the sensor cleared; "
+                             "about %.0f mm should remain after the runout retract."
+                             % (self.creator5_tool_index, self.runout_distance,
+                                self.runout_remaining_length))
         self._handle_toolhead_sensor_runout(runout_helper.filament_present, "tool_start",
                                             gcmd="callback")
+        runout_helper.reset_runout_distance_info()
         runout_helper.min_event_systime = (self.reactor.monotonic() + runout_helper.event_delay)
+
+    def set_creator5_runout_delay(self, enabled):
+        """
+        Turns the Creator 5 delayed runout on or off (creator5_toolchanger's runout_delay
+        switch): on, the runout fires after runout_distance of this tool's extrusion and the
+        sensor debounces for runout_debounce_delay; off, it fires after debounce_delay as before.
+
+        :param enabled: The switch's state
+        """
+        if self.runout_distance <= 0 or getattr(self, "fila_tool_start", None) is None:
+            return
+        helper = self.fila_tool_start.runout_helper
+        self.creator5_runout_delay = bool(enabled)
+        helper.reset_runout_distance_info()
+        helper.runout_distance = self.runout_distance if enabled else 0.
+        button = getattr(self, "debounce_button_start", None)
+        if button is not None:
+            button.debounce_delay = self.runout_debounce_delay if enabled else self.debounce_delay
+
+    def _creator5_sensor_extruder_pos(self, eventtime):
+        print_time = self.printer.lookup_object("mcu").estimated_print_time(eventtime)
+        return self.toolhead_extruder.find_past_position(print_time)
+
+    def _creator5_pause_after_distance(self, eventtime):
+        helper = self.fila_tool_start.runout_helper
+        if helper.filament_present:
+            # Refilled during the delay: no runout
+            helper.reset_runout_distance_info()
+            helper.min_event_systime = eventtime + helper.event_delay
+            return self.reactor.NEVER
+        return RunoutHelper._pause_after_distance(helper, eventtime)
 
     def note_tool_start_callback(self, state, force=False, gcmd: AFCGcmd="callback"):
         """

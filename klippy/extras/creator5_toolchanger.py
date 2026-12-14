@@ -462,6 +462,13 @@ class Creator5Toolchanger:
         self.door_notify_switch = Creator5MiscSwitch(
             self.printer, self.gcode, 'door_notify',
             config.getboolean('door_notify_default', False))
+        # Keep printing on the filament past each tool's runout sensor and
+        # refill with the tool docked (runout_sensor_to_nozzle_distance and
+        # runout_remaining_length on each AFC_extruder; C5_FILAMENT_RUNOUT).
+        self.runout_delay_switch = Creator5MiscSwitch(
+            self.printer, self.gcode, 'runout_delay',
+            config.getboolean('runout_delay_default', False),
+            self._sync_runout_delay)
         for name, handler in (
             ('C5_TOOL_STATUS', self.cmd_status),
             ('C5_TOOL_SELECT', self.cmd_select),
@@ -2258,6 +2265,13 @@ class Creator5Toolchanger:
         # PAUSE marked the print paused; the switch resumed it directly.
         self.printer.lookup_object('pause_resume').is_paused = False
         self._run('SET_HEATER_TEMPERATURE HEATER=%s TARGET=0' % source)
+
+    def _sync_runout_delay(self):
+        enabled = self.runout_delay_switch.enabled
+        for _, extruder in self.printer.lookup_objects('AFC_extruder'):
+            setter = getattr(extruder, 'set_creator5_runout_delay', None)
+            if setter is not None:
+                setter(enabled)
 
     def _sync_clog_sensors(self, tool=None):
         # firmwareExe disables all four wheels, then resets and enables only

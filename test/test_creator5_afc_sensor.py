@@ -42,6 +42,46 @@ def load_method(filename, class_name, method_name, symbols=None):
 
 
 class Creator5AfcSensorTest(unittest.TestCase):
+    def test_runout_delay_switch_sets_distance_and_debounce(self):
+        setter = load_method('AFC_extruder.py', 'AFCExtruder',
+                             'set_creator5_runout_delay')
+        source = mock.Mock()
+        source.runout_distance = 592.
+        source.runout_debounce_delay = .1
+        source.debounce_delay = 10.
+        helper = source.fila_tool_start.runout_helper
+        setter(source, True)
+        self.assertEqual(helper.runout_distance, 592.)
+        self.assertEqual(source.debounce_button_start.debounce_delay, .1)
+        self.assertTrue(source.creator5_runout_delay)
+        # off: the runout fires after the old debounce, with no distance
+        setter(source, False)
+        self.assertEqual(helper.runout_distance, 0.)
+        self.assertEqual(source.debounce_button_start.debounce_delay, 10.)
+        self.assertFalse(source.creator5_runout_delay)
+
+    def test_refill_during_the_delay_cancels_the_runout(self):
+        pause = load_method('AFC_extruder.py', 'AFCExtruder',
+                            '_creator5_pause_after_distance',
+                            {'RunoutHelper': mock.Mock()})
+        source = mock.Mock()
+        helper = source.fila_tool_start.runout_helper
+        helper.filament_present = True
+        helper.event_delay = 3.
+        source.reactor.NEVER = 9999.
+        self.assertEqual(pause(source, 10.), 9999.)
+        helper.reset_runout_distance_info.assert_called_once()
+        self.assertEqual(helper.min_event_systime, 13.)
+
+    def test_distance_counts_the_sensor_tools_own_extruder(self):
+        position = load_method('AFC_extruder.py', 'AFCExtruder',
+                               '_creator5_sensor_extruder_pos')
+        source = mock.Mock()
+        source.printer.lookup_object.return_value.estimated_print_time.return_value = 12.5
+        source.toolhead_extruder.find_past_position.return_value = 350.
+        self.assertEqual(position(source, 10.), 350.)
+        source.toolhead_extruder.find_past_position.assert_called_once_with(12.5)
+
     def test_infinite_spool_changes_to_selected_loaded_head(self):
         runout = load_method('AFC_lane.py', 'AFCLane',
                              '_perform_creator5_infinite_runout')
