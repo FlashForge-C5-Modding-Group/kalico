@@ -12,7 +12,7 @@ import inspect
 import threading
 
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, lru_cache
 from queue import Queue
 from klippy.configfile import error
 from klippy import Printer, chelper
@@ -62,6 +62,30 @@ MATERIAL_TEMPS = {
 def _material_key(name: str) -> str:
     """Lowercase, keeping letters, digits and '+' (PLA-CF and pla cf both become placf)."""
     return ''.join(ch for ch in str(name).lower() if ch.isalnum() or ch == '+')
+
+
+@lru_cache(maxsize=128)
+def _material_temp(material: str, defaults: tuple):
+    """
+    Temperature for a material name, or None: the most specific match wins,
+    default_material_temps first, then the built-in MATERIAL_TEMPS (so PLA-CF
+    does not take PLA's temp). Cached: each tool's status recomputes it on
+    every query, and a lane's material and the config list rarely change.
+    """
+    lane_material = _material_key(material)
+    best_len, best_temp = 0, None
+    for mat in defaults:
+        key, _, value = mat.partition(":")
+        key = _material_key(key)
+        if key and key != 'default' and key in lane_material and len(key) > best_len:
+            try:
+                best_len, best_temp = len(key), float(value)
+            except ValueError:
+                continue
+    for key, value in MATERIAL_TEMPS.items():
+        if key in lane_material and len(key) > best_len:
+            best_len, best_temp = len(key), value
+    return best_temp
 
 
 ERROR_STR = "Error trying to import {import_lib}, please rerun install-afc.sh script in your AFC-Klipper-Add-On directory then restart klipper\n\n{trace}"
@@ -863,21 +887,8 @@ class afc:
             temp_value = cur_lane.extruder_temp
             using_min_value = False
         elif cur_lane.material:
-            # The most specific match wins: default_material_temps first, then
-            # the built-in MATERIAL_TEMPS (so PLA-CF does not take PLA's temp)
-            lane_material = _material_key(cur_lane.material)
-            best_len, best_temp = 0, None
-            for mat in self.default_material_temps or []:
-                key, _, value = mat.partition(":")
-                key = _material_key(key)
-                if key and key != 'default' and key in lane_material and len(key) > best_len:
-                    try:
-                        best_len, best_temp = len(key), float(value)
-                    except ValueError:
-                        continue
-            for key, value in MATERIAL_TEMPS.items():
-                if key in lane_material and len(key) > best_len:
-                    best_len, best_temp = len(key), value
+            best_temp = _material_temp(str(cur_lane.material),
+                                       tuple(self.default_material_temps or ()))
             if best_temp is not None:
                 temp_value = best_temp
                 using_min_value = False
