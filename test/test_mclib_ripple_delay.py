@@ -134,6 +134,39 @@ class PoolTest(unittest.TestCase):
         self.assertFalse(ripple.keep_new([100., 104.], [60., 106.]))
         # Won both, but by too little
         self.assertFalse(ripple.keep_new([100., 104.], [98., 101.]))
+        # Won both by 20%, but the readings' noise covers the gap
+        self.assertFalse(ripple.keep_new([100., 104.], [80., 85.], noise=10.))
+        self.assertTrue(ripple.keep_new([100., 104.], [80., 85.], noise=5.))
+
+    def test_noise_keeps_the_old_table_on_a_small_gain(self):
+        old = {(1, 1): [500., 510.]}
+        new = {(1, 1): [400., 410.]}
+        off = {(1, 1): [900., 950.]}
+        self.assertEqual(
+            ripple.choose_tables([1], old, new, off, True, {(1, 1): 5.}),
+            {1: ('new', set())})
+        self.assertEqual(
+            ripple.choose_tables([1], old, new, off, True, {(1, 1): 60.}),
+            {1: ('old', set())})
+
+    def test_noise_is_the_scatter_between_paired_readings(self):
+        old = {(1, 1): [500., 520.], (4, 1): [100., 100.]}
+        new = {(1, 1): [400., 380.], (4, 1): [50., 50.]}
+        noise = ripple.reading_noise([old, new])
+        self.assertAlmostEqual(noise[(1, 1)], math.sqrt(200.))
+        self.assertEqual(noise[(4, 1)], 0.)
+
+    def test_refit_uses_every_point(self):
+        a = np.array([3e-3 + 1e-3j, -2e-3j, 1e-3])
+        g = np.array([.2 - .1j, .05j, -.1])
+        cs = [0j, .015, .015j, .01 - .02j]
+        rng = np.random.default_rng(1)
+        points = [(c, a + g * c + rng.normal(0, 1e-5, 3)) for c in cs]
+        offset, gain = ripple.fit_response(points)
+        self.assertLess(np.linalg.norm(gain - g), .005)
+        best = ripple._step(0j, offset, gain)
+        exact = -np.vdot(g, a) / np.vdot(g, g)
+        self.assertLess(abs(best - ripple._clamp(exact)), 1e-3)
 
     def test_each_harmonic_keeps_what_wins_for_it(self):
         old = {(1, 1): [200., 210.], (1, 0): [880., 900.],

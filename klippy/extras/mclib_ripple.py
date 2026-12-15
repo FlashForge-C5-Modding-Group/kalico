@@ -56,6 +56,11 @@ FITS = ('AUTO', 'ONE', 'SPEEDS')
 KEEP_GAIN = 0.05
 
 
+# A new set must also beat the old by this many times the noise of the
+# difference (from how far each set's two readings differ)
+KEEP_SIGMAS = 2.
+
+
 def window_slice(times, begin, end):
     return slice(np.searchsorted(times, begin, side='left'),
                  np.searchsorted(times, end, side='right'))
@@ -94,37 +99,60 @@ def check_speed(speeds):
     return round(math.sqrt(a * b), 1)
 
 
-def keep_new(old, new, min_gain=KEEP_GAIN):
+def keep_new(old, new, noise=0., min_gain=KEEP_GAIN):
     """Readings taken old, new, new, old: the new set wins only if it beats
-    the old reading next to it both times and its average is min_gain
-    lower, so one lucky or unlucky reading doesn't decide."""
+    the old reading next to it both times, its average is min_gain lower and
+    the difference of the sums is KEEP_SIGMAS times its noise (noise: the
+    noise of one reading), so one lucky or unlucky reading doesn't decide."""
+    gap = sum(old) - sum(new)
     return (new[0] < old[0] and new[1] < old[1]
-            and sum(new) <= (1. - min_gain) * sum(old))
+            and sum(new) <= (1. - min_gain) * sum(old)
+            and gap >= KEEP_SIGMAS * 2. * noise)
 
 
-def choose_tables(ks, old, new, off, same_delay):
+def reading_noise(sets):
+    """{(k, direction): run-to-run noise of one reading}, pooled from the
+    two readings each of the sets ({key: [first, second]} each). The
+    half-order noise doesn't stand in for it: what sits there comes back the
+    same every run."""
+    pairs = {}
+    for readings in sets:
+        for key, (a, b) in readings.items():
+            pairs.setdefault(key, []).append(.5 * (a - b) ** 2)
+    return {key: math.sqrt(sum(v) / len(v)) for key, v in pairs.items()}
+
+
+def choose_tables(ks, old, new, off, same_delay, noise=None):
     """Per harmonic ('old' or 'new', directions to turn off), from readings
     {(k, direction): [first, second]} taken old, new, off, off, new, old
-    (missing = not measured). Harmonics are measured at their own
+    (missing = not measured) and noise {(k, direction): noise of one
+    reading} (missing = none). Harmonics are measured at their own
     frequencies in the same captures, so each is judged alone and a harmful
     one can't ride along with the rest; a direction whose correction leaves
     more than none is turned off. Old tables only fit their own delay: when
     the delay changed, old or new is chosen for the whole set first."""
+    noise = noise or {}
+
     def total(r, keys):
         return [sum(r[key][i] for key in keys) for i in (0, 1)]
+
+    def sigma(keys):
+        return math.sqrt(sum(noise.get(key, 0.) ** 2 for key in keys))
     pick = None
     both = [key for key in new if key in old]
     if not same_delay and both:
-        pick = 'new' if keep_new(total(old, both), total(new, both)) else 'old'
+        pick = ('new' if keep_new(total(old, both), total(new, both),
+                                  sigma(both)) else 'old')
     out = {}
     for k in ks:
         keys = [(k, d) for d in (0, 1) if (k, d) in old and (k, d) in new]
         base = pick or ('new' if keys and keep_new(total(old, keys),
-                                                   total(new, keys))
+                                                   total(new, keys),
+                                                   sigma(keys))
                         else 'old')
         kept = new if base == 'new' else old
         offs = {d for d in (0, 1) if (k, d) in kept and (k, d) in off
-                and keep_new(kept[(k, d)], off[(k, d)])}
+                and keep_new(kept[(k, d)], off[(k, d)], sigma([(k, d)]))}
         out[k] = (base, offs)
     return out
 
@@ -163,6 +191,15 @@ def _step(c, vib, gain):
     """Correction that cancels vib (a complex vector per axis) given the
     response gain to a change of c: least squares over the axes."""
     return complex(_clamp(c - np.vdot(gain, vib) / np.vdot(gain, gain)))
+
+
+def fit_response(points):
+    """Vibration a + gain * c (complex vectors per axis) fitted by least
+    squares to every measured [(c, vibration)]; needs two distinct c."""
+    design = np.array([[1., c] for c, _ in points], complex)
+    sol = np.linalg.lstsq(design, np.array([r for _, r in points]),
+                          rcond=None)[0]
+    return sol[0], sol[1]
 
 
 def pick_speeds(rows, count):
@@ -507,7 +544,7 @@ class MCLibRipple:
         delta = self.probe
         probes = [measure({k: {d: cs[k][d] + step for d in (0, 1)}
                            for k in ks}) for step in (delta, 1j * delta)]
-        gains, new, best = {}, {}, {}
+        gains, new, best, seen = {}, {}, {}, {}
         for k in ks:
             for d in (0, 1):
                 r0 = base[d][k][0]
@@ -520,6 +557,9 @@ class MCLibRipple:
                     continue  # the probes didn't move it out of the noise
                 gains[(k, d)] = gain
                 new[(k, d)] = _step(cs[k][d], r0, gain)
+                seen[(k, d)] = [(cs[k][d], r0),
+                                (cs[k][d] + delta, probes[0][d][k][0]),
+                                (cs[k][d] + 1j * delta, probes[1][d][k][0])]
         for _ in range(rounds):
             if not gains:
                 break
@@ -527,12 +567,17 @@ class MCLibRipple:
             for (k, d), c in new.items():
                 trial[k][d] = c
             vib = measure(trial)
-            for key, gain in gains.items():
+            for key in gains:
                 k, d = key
                 r = vib[d][k][0]
                 if np.linalg.norm(r) < np.linalg.norm(best[key][1]):
                     best[key] = (new[key], r)
-                new[key] = _step(best[key][0], best[key][1], gain)
+                # Every point measured so far pins the response down better
+                # than the two probes alone: refit it and step from the fit
+                seen[key].append((new[key], r))
+                offset, gain = fit_response(seen[key])
+                gains[key] = gain
+                new[key] = _step(0j, offset, gain)
         out = {}
         for k in ks:
             before = {d: float(np.linalg.norm(base[d][k][0])) for d in (0, 1)}
@@ -810,9 +855,10 @@ class MCLibRipple:
                 for which in seen:
                     seen[which] = {key: v for key, v in seen[which].items()
                                    if len(v) == 2}
+                noise = reading_noise(seen.values())
                 same_delay = abs(delay - previous_delay) < .5e-6
                 choice = choose_tables(ks, seen['old'], seen['new'],
-                                       seen['off'], same_delay)
+                                       seen['off'], same_delay, noise)
                 final = {k: without((tables if choice[k][0] == 'new'
                                      else previous).get(k, []), choice[k][1])
                          for k in ks}
@@ -830,9 +876,12 @@ class MCLibRipple:
                         ", %s off" % ("fwd" if d else "rev")
                         for d in (1, 0) if d in offs)
                     parts.append("h%d %s (fwd/rev new %s/%s, previous %s/%s,"
-                                 " off %s/%s)" % ((k, label) + tuple(
+                                 " off %s/%s, noise %s/%s)" % ((k, label) + tuple(
                                      mean(w, k, d) for w in ('new', 'old',
                                                              'off')
+                                     for d in (1, 0)) + tuple(
+                                     "%.0f" % (noise[(k, d)] * 1e6)
+                                     if (k, d) in noise else "-"
                                      for d in (1, 0))))
                 lo, hi, _ = self.sweep
                 gcmd.respond_info(
