@@ -69,6 +69,7 @@ class PrinterStats:
         self.stats_timer = reactor.register_timer(self.generate_stats)
         self.stats_cb = []
         self.printer.register_event_handler("klippy:ready", self.handle_ready)
+        self._last_log_time = None
 
     def handle_ready(self):
         self.stats_cb = [
@@ -82,9 +83,14 @@ class PrinterStats:
 
     def generate_stats(self, eventtime):
         stats = [cb(eventtime) for cb in self.stats_cb]
-        if max([s[0] for s in stats]) and get_danger_options().log_statistics:
-            stats_str = " ".join([s[1] for s in stats if s[1]])
-            logging.info("Stats %.1f: %s", eventtime, stats_str)
+        danger_options = get_danger_options()
+        if max([s[0] for s in stats]) and danger_options.log_statistics:
+            interval = danger_options.log_statistics_interval
+            if (self._last_log_time is None
+                    or eventtime >= self._last_log_time + interval):
+                self._last_log_time = eventtime
+                stats_str = " ".join([s[1] for s in stats if s[1]])
+                logging.info("Stats %.1f: %s", eventtime, stats_str)
         return eventtime + 1.0
 
 

@@ -138,6 +138,8 @@ A collection of Kalico-specific system options
 #   If statistics should be logged
 #   (helpful for keeping the log clean during development)
 #   The default is True.
+#log_statistics_interval: 1.0
+#   Seconds between logged statistics lines. The default is 1.0.
 #log_config_file_at_startup: True
 #   If the config file should be logged at startup
 #   The default is True.

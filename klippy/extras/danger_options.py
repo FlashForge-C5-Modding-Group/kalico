@@ -3,6 +3,9 @@ class DangerOptions:
         self.minimal_logging = config.getboolean("minimal_logging", False)
         verbose = not self.minimal_logging
         self.log_statistics = config.getboolean("log_statistics", verbose)
+        self.log_statistics_interval = config.getfloat(
+            "log_statistics_interval", 1.0, above=0.0
+        )
         self.log_config_file_at_startup = config.getboolean(
             "log_config_file_at_startup", verbose
         )
