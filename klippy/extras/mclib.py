@@ -120,6 +120,7 @@ class MCLIB:
         self.printer.register_event_handler("klippy:mcu_identify",
                                             self._handle_mcu_identify)
         self.set_current_cmd = None
+        self.get_microstep_v2motor_cmd = None
         gcode = self.printer.lookup_object('gcode')
         gcode.register_mux_command("MCLIB_SET_CURRENT", "STEPPER", self.name,
                                    self.cmd_MCLIB_SET_CURRENT,
@@ -206,6 +207,17 @@ class MCLIB:
         if self.query_status_cmd is not None:
             self.mcu.register_response(self._handle_status, "mclib_status",
                                        self.oid)
+        # Rotor phase readout (same protocol as Snapmaker U1's v2motor);
+        # absent on older mainboard firmware
+        if self.mcu.try_lookup_command(
+                "mclib_get_microstep_v2motor oid=%c") is not None:
+            try:
+                self.get_microstep_v2motor_cmd = self.mcu.lookup_query_command(
+                    "mclib_get_microstep_v2motor oid=%c",
+                    "mclib_microstep_v2motor oid=%c index=%u",
+                    oid=self.oid)
+            except Exception:
+                self.get_microstep_v2motor_cmd = None
         self.set_slip_cmd = self.mcu.try_lookup_command(
             "mclib_config_slip oid=%c mode=%c")
         # Control-loop duration counts; absent on older firmware
@@ -391,6 +403,22 @@ class MCLIB:
                           ('err_min', min), ('err_max', max)):
             value = params[key] / 1000.
             h[key] = value if h[key] is None else pick(h[key], value)
+
+    def query_phase(self):
+        """Rotor electrical phase, 0..1023, matching the TMC MSCNT scale.
+
+        Same interface as a TMC driver and U1's v2motor mclib: phase is the
+        reversed upper 10 bits of the 16-bit electrical-angle index.
+        """
+        if self.get_microstep_v2motor_cmd is None:
+            raise self.printer.command_error(
+                "%s: firmware has no mclib_get_microstep_v2motor" % self.name)
+        params = self.get_microstep_v2motor_cmd.send([self.oid])
+        phase = params['index'] >> 6
+        return (1023 - phase) % 1024
+
+    def get_phase_offset(self):
+        return (0, (1 << self.microstep) * 4)
 
     def query_health(self):
         """Ask the MCU for its counters; the reply adds to self.health."""

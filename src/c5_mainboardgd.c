@@ -315,6 +315,23 @@ command_mclib_query_status(uint32_t *args)
 }
 DECL_COMMAND(command_mclib_query_status, "mclib_query_status oid=%c");
 
+// Rotor electrical phase in the same request/response format as Snapmaker
+// U1's v2motor mclib command (0..65535 = one electrical revolution), so
+// host code written for that protocol (e.g. homing_precise_corexy phase
+// query) can be used here.  m->phase is the commanded microstep phase.
+void
+command_mclib_get_microstep_v2motor(uint32_t *args)
+{
+    uint8_t oid = args[0];
+    struct c5_mclib_motor *motor = lookup_motor(oid);
+    irqstatus_t flag = irq_save();
+    uint16_t index = motor->phase;
+    irq_restore(flag);
+    sendf("mclib_microstep_v2motor oid=%c index=%u", oid, (unsigned int)index);
+}
+DECL_COMMAND(command_mclib_get_microstep_v2motor,
+             "mclib_get_microstep_v2motor oid=%c");
+
 // One slip log entry per query (a burst overflows the transmit buffer)
 void
 command_mclib_query_slip_event(uint32_t *args)
