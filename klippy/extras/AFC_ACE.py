@@ -36,6 +36,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
+from klippy.extras.latest_file_writer import LatestFileWriter
+
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from gcode import GCodeCommand, GCodeDispatch
@@ -416,6 +418,11 @@ class afcACE(afcUnit):
         # the filament is: fed to the head's switch on insert, or parked just past
         # it by a multiplex unload
         self._lane_flags: Dict[str, Set[str]] = {}
+        self._flag_writers: Dict[str, LatestFileWriter] = {}
+        # Read persisted flags before a print starts; during a toolchange the
+        # reactor must not read the eMMC synchronously either.
+        for flag_kind in ("staged_at_toolhead", "parked_near_switch"):
+            self._lanes_flagged(flag_kind)
         # heads: the head (tool 0-3) each slot feeds, '-' for an unused slot. The
         # unit makes a lane and hub for every slot that has no lane in the config.
         heads = config.getlist("heads", None)
@@ -715,6 +722,9 @@ class afcACE(afcUnit):
         one hands it back. Safe with no live connection.
         """
         self._stop_dry_rotate()
+        writers, self._flag_writers = self._flag_writers, {}
+        for writer in writers.values():
+            writer.close()
         ace = self._ace
         if ace is not None:
             with contextlib.suppress(Exception):
@@ -2130,6 +2140,13 @@ class afcACE(afcUnit):
                 self._lane_flags[kind] = set()
         return self._lane_flags[kind]
 
+    def _flag_writer(self, kind: str) -> LatestFileWriter:
+        writer = self._flag_writers.get(kind)
+        if writer is None:
+            writer = self._flag_writers[kind] = LatestFileWriter(
+                self._flag_file(kind), f"afc_ace_{kind}")
+        return writer
+
     def _set_lane_flag(self, kind: str, lane_name: str, on: bool) -> None:
         names = self._lanes_flagged(kind)
         if (lane_name in names) == on:
@@ -2139,8 +2156,7 @@ class afcACE(afcUnit):
         else:
             names.discard(lane_name)
         try:
-            with open(self._flag_file(kind), "w") as f:
-                json.dump(sorted(names), f)
+            self._flag_writer(kind).submit(json.dumps(sorted(names)))
         except OSError as e:
             self.logger.warning(f"ACE: could not save the {kind} lanes: {e}")
 

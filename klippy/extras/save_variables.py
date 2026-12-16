@@ -6,8 +6,11 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import ast
 import configparser
+import io
 import logging
 import os
+
+from klippy.extras.latest_file_writer import LatestFileWriter
 
 
 class SaveVariables:
@@ -21,6 +24,11 @@ class SaveVariables:
             self.loadVariables()
         except self.printer.command_error as e:
             raise config.error(str(e))
+        # SAVE_VARIABLE runs on the reactor and can be called during a print
+        # (misc switches, filament/setup state). Keep the eMMC write off it.
+        self._writer = LatestFileWriter(self.filename, "save_variables")
+        self.printer.register_event_handler("klippy:disconnect",
+                                            self._writer.close)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
             "SAVE_VARIABLE",
@@ -53,20 +61,14 @@ class SaveVariables:
             raise gcmd.error("Unable to parse '%s' as a literal" % (value,))
         newvars = dict(self.allVariables)
         newvars[varname] = value
-        # Write file
         varfile = configparser.ConfigParser()
         varfile.add_section("Variables")
         for name, val in sorted(newvars.items()):
             varfile.set("Variables", name, repr(val))
-        try:
-            f = open(self.filename, "w")
-            varfile.write(f)
-            f.close()
-        except:
-            msg = "Unable to save variable"
-            logging.exception(msg)
-            raise gcmd.error(msg)
-        self.loadVariables()
+        buf = io.StringIO()
+        varfile.write(buf)
+        self.allVariables = newvars
+        self._writer.submit(buf.getvalue())
 
     def get_status(self, eventtime):
         return {"variables": self.allVariables}
