@@ -1265,13 +1265,21 @@ class afcACE2(afcACE):
         self.slot_leds = config.getboolean("slot_leds", True)
         self._slot_leds_shown: Optional[Tuple[bool, ...]] = None
         # Staging: skip_factory_autostage turns the factory identify off on
-        # every slot.  AFC then stages an insert itself, stage_initial_dist mm into the unit
-        # plus dist_hub.
+        # every slot. AFC then stages an insert itself, stage_initial_dist mm
+        # into the unit plus dist_hub.
+        #
+        # Default False (factory identify on): the ACE's insertion tag search
+        # is what refreshes its RFID cache, and the host cannot reliably read a
+        # stationary spool's tag (cmd 68 needs the tag in the antenna field and
+        # cmd 13 serves the stale cached record). With identify off, a spool
+        # swapped into the slot can keep the previous spool's cached SKU and
+        # load temperature. Opting out still skips the slow factory cycle; set
+        # skip_factory_autostage: True for that old behaviour.
         legacy = config.getsection("AFC_ACE2_rfid") if config.has_section("AFC_ACE2_rfid") else None
-        skip_factory_stage = True
+        skip_factory_stage = False
         legacy_stage_dist = 330.0
         if legacy:
-            skip_factory_stage = legacy.getboolean("skip_factory_autostage", True)
+            skip_factory_stage = legacy.getboolean("skip_factory_autostage", False)
             legacy_stage_dist = legacy.getfloat("stage_initial_dist", 330.0, minval=0.0)
 
         self.skip_factory_autostage = config.getboolean("skip_factory_autostage",
@@ -1323,6 +1331,10 @@ class afcACE2(afcACE):
         try:
             self._ace.set_identify(not self.skip_factory_autostage)
             self.logger.info(f"ACE2 {self.name}: factory identify {state} for every slot")
+            if self.skip_factory_autostage:
+                self.logger.warning(
+                    f"ACE2 {self.name}: factory identify off; the ACE may keep the "
+                    "previous spool's cached RFID data after a spool swap")
         except Exception as e:
             self.logger.warning(
                 f"ACE2 {self.name}: factory identify {state} failed (non-fatal): {e}")

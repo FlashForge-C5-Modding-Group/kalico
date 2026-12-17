@@ -1000,6 +1000,10 @@ class afcACE(afcUnit):
         self._prev_states_stale = True
         self._empty_since.clear()
         self._unconfirmed_inserts.clear()
+        if self._defer_factory_rfid():
+            for lane in self.lanes.values():
+                lane._afc_rfid_slot_emptied = False
+                lane._afc_tag_watch = None
         # Defer off the reconnect/serial path so the ACE acks don't block it.
         self.afc.reactor.register_callback(self._resync_assist_after_reconnect)
         # The reset also undid any setup listeners made (AFC_ACE2_rfid's
@@ -1246,7 +1250,16 @@ class afcACE(afcUnit):
             if self._is_virtual_hub(lane):
                 lane._load_state = lane.tool_loaded
 
-            slot_status = slots[slot].get("status", "")
+            slot_data = slots[slot]
+            slot_status = slot_data.get("status", "")
+            if (slot_status == "empty"
+                and hw_status.get("status") == "ready"
+                and slot_data.get("slot_status") == "ready"
+                and slot_data.get("rfid") == 0
+                and self._defer_factory_rfid()):
+                # Remember an idle empty slot even if an unload caused the
+                # normal removal edge to be missed during re-baselining.
+                lane._afc_rfid_slot_emptied = True
             slot_ready = slot_status == "ready"
             slot_transient = slot_status in ("shifting", "feeding", "unwinding")
 
@@ -1593,6 +1606,25 @@ class afcACE(afcUnit):
         except Exception:
             return False
 
+    def _defer_factory_rfid(self) -> bool:
+        """
+        True when a newly inserted spool must be staged before its RFID tag can
+        be trusted. With factory identify on, the ACE runs its own insert
+        cycle; the cached record returned before the host staging feed can
+        still be the previous spool's until the tag is read and the toolhead
+        switch is reached.
+
+        Only ACE 2 units have skip_factory_autostage (False by default), so a
+        V1 ACE is never deferred here.
+
+        :return bool: True when the deferred insert/tag confirmation applies
+        """
+        return (self._uses_firmware_rfid
+                and self.mode == MODE_DIRECT
+                and self.insert_feed_to_toolhead
+                and not getattr(self, "multiplex", False)
+                and not getattr(self, "skip_factory_autostage", True))
+
     def on_filament_insert(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         ACE-specific insertion: refresh RFID inventory, apply spool defaults, sync to spoolman.
@@ -1606,6 +1638,16 @@ class afcACE(afcUnit):
         slot = self._get_slot(lane.name)
         if slot >= self.SLOTS_PER_UNIT:
             return
+        previous_sku = None
+        saw_empty_slot = False
+        if self._defer_factory_rfid():
+            # The removal path clears inventory fields but keeps the last
+            # raw response for comparison with the next staged spool.
+            previous_info = self._slot_inventory[slot].get("raw") or {}
+            previous_sku = previous_info.get("sku") or ""
+            saw_empty_slot = getattr(lane, "_afc_rfid_slot_emptied", False)
+            lane._afc_rfid_slot_emptied = False
+            lane._afc_tag_watch = None
         saved_spool_id = lane.spool_id
         # A spool_id present at insert is a freshly-staged scan or a remembered
         # spool; the staged id lets a fresh scan survive remember_spool off.
@@ -1613,10 +1655,9 @@ class afcACE(afcUnit):
         lane._afc_staged_spool_id = None
         # set_loaded() just sent the lookup for a staged spool; it must still apply
         self.afc.spool.clear_values(lane, cancel_lookups=False)
-        # The firmware reads the tag as the filament goes in: apply it now.
-        # (The ACE 2 reads the tag host-side (AFC_ACE2_rfid) on the post_insert
-        # event instead.)
-        if self._uses_firmware_rfid:
+        # The firmware reads the tag as the filament goes in: apply it now,
+        # unless the insert is deferred until after staging (below).
+        if self._uses_firmware_rfid and previous_sku is None:
             slot_info = self._read_slot_tag(slot)
             if apply_filament_defaults is not None:
                 self.afc.spool._set_values(lane, gcmd=gcmd)
@@ -1633,6 +1674,12 @@ class afcACE(afcUnit):
                 self._watch_slot_tag(lane, slot)
             # V1 ACE does not create/match Spoolman: SKUs aren't unique and the
             # reader has no per-tag UID, so only the tag values are applied.
+        elif self._uses_firmware_rfid and apply_filament_defaults is not None:
+            # Deferred insert: the cached tag may still be the previous
+            # spool's, so leave the lane's tag values unset until the
+            # post-staging watch confirms a fresh read; still restore AFC's
+            # default values.
+            self.afc.spool._set_values(lane, gcmd=gcmd)
 
         if (saved_spool_id
             and not lane.spool_id
@@ -1645,10 +1692,18 @@ class afcACE(afcUnit):
         self.lane_illuminate_spool(lane)
         self._hub_load_suppressed.discard(lane.name)
         self.afc.save_vars()
+        spool_generation = lane._spool_request_generation
         try:
             self.prep_post_load(lane, gcmd=gcmd)
         except Exception as e:
             self.logger.error(f"ACE on_filament_insert: prep_post_load error for {lane.name}: {e}")
+        else:
+            if (previous_sku is not None
+                and not lane.spool_id
+                and lane._spool_request_generation == spool_generation
+                and lane.name in self._toolhead_staged()):
+                self._watch_slot_tag(lane, slot, previous_sku=previous_sku,
+                                     saw_empty_slot=saw_empty_slot)
         # The spool has just spun (preload/feed-to-hub swept the tag past the
         # reader). Notify integrations (e.g. ACE2 RFID) so they can read the tag
         # now, while it's freshly positioned. Fire-and-forget; never fatal.
@@ -1663,7 +1718,9 @@ class afcACE(afcUnit):
     TAG_WATCH_S = 60.0
     TAG_WATCH_INTERVAL_S = 2.0
 
-    def _watch_slot_tag(self, lane: AFCLane, slot: int) -> None:
+    def _watch_slot_tag(self, lane: AFCLane, slot: int,
+                        *, previous_sku: Optional[str] = None,
+                        saw_empty_slot: bool = False) -> None:
         """
         Ask the firmware for a just-inserted slot's tag until it reads one,
         the spool comes out again or TAG_WATCH_S passes, then apply it. A new
@@ -1671,28 +1728,74 @@ class afcACE(afcUnit):
 
         :param lane: lane the slot feeds
         :param slot: 0-based ACE slot index
+        :param previous_sku: prior factory RFID record, or None for the legacy watch
+        :param saw_empty_slot: the ACE observed the slot empty before this insert
         """
         token = object()
         lane._afc_tag_watch = token
-        deadline = self.reactor.monotonic() + self.TAG_WATCH_S
+        spool_generation = lane._spool_request_generation
+        watch_start = self.reactor.monotonic()
+        deadline = watch_start + self.TAG_WATCH_S
+
+        def confirmed_slot_tag() -> bool:
+            # GET_STATUS reports the slot's live recognition state separately
+            # from the cached product record returned by GET_FILAMENT_INFO.
+            slots = self._cached_hw_status.get("slots", [])
+            if (not saw_empty_slot
+                or (self._hw_status_time or 0) <= watch_start
+                or slot >= len(slots)
+                or not isinstance(slots[slot], dict)):
+                return False
+            slot_data = slots[slot]
+            return (slot_data.get("status") == "ready"
+                    and slot_data.get("slot_status") == "ready"
+                    and slot_data.get("rfid") == 2)
+
+        def pending() -> bool:
+            if getattr(lane, '_afc_tag_watch', None) is not token or not lane.prep_state:
+                return False
+            return (previous_sku is None
+                    or (lane._spool_request_generation == spool_generation
+                        and not lane.spool_id
+                        and lane.name in self._toolhead_staged()))
 
         def watch(eventtime: float) -> None:
             while self.reactor.monotonic() < deadline:
                 self.reactor.pause(self.reactor.monotonic() + self.TAG_WATCH_INTERVAL_S)
-                if (getattr(lane, '_afc_tag_watch', None) is not token
-                    or not lane.prep_state):
+                if not pending():
                     return
-                self._refresh_slot_inventory(slot)
+                if (previous_sku is not None
+                    and (self._operation_active
+                         or self._cached_hw_status.get("status") != "ready")):
+                    continue
+                refreshed = self._refresh_slot_inventory(slot)
+                if not pending():
+                    return
+                if (previous_sku is not None
+                    and (not refreshed
+                         or self._operation_active
+                         or self._cached_hw_status.get("status") != "ready")):
+                    continue
                 inv = self._slot_inventory[slot]
                 if (inv.get("rfid") != 2
                     or self._shared_rfid_ambiguous(slot)):
                     continue
+                if previous_sku is not None:
+                    sku = inv.get("sku")
+                    if not sku or not inv.get("material"):
+                        continue
+                    if sku == previous_sku and not confirmed_slot_tag():
+                        continue
                 apply_filament_defaults(lane, inv)
                 self.afc.save_vars()
                 self.logger.info(f"ACE {self.name}: {lane.name} tag read after insert: "
                                  f"{lane.spool_vendor or '?'} {lane.material or '?'} "
                                  f"{lane.color or ''}")
                 return
+
+            if previous_sku is not None and pending():
+                self.logger.warning(f"ACE {self.name}: {lane.name} RFID could not be "
+                                    "confirmed after staging; check the spool material")
 
         self.reactor.register_callback(watch)
 
@@ -1707,6 +1810,9 @@ class afcACE(afcUnit):
         slot = self._get_slot(lane.name)
         if slot < self.SLOTS_PER_UNIT:
             self._clear_slot_inventory(slot)
+        if self._defer_factory_rfid():
+            lane._afc_tag_watch = None
+            lane._afc_rfid_slot_emptied = True
         self._hub_load_suppressed.discard(lane.name)
         self._set_toolhead_staged(lane.name, False)
         self._set_parked_near_switch(lane.name, False)
@@ -2646,7 +2752,7 @@ class afcACE(afcUnit):
                 msg += "<span class=success--text> AND LOADED</span>"
                 self.lane_illuminate_spool(cur_lane)
 
-                if apply_filament_defaults is not None:
+                if apply_filament_defaults is not None and not self._defer_factory_rfid():
                     slot_info = self._slot_inventory[slot] if slot < self.SLOTS_PER_UNIT else {}
                     apply_filament_defaults(
                         cur_lane, slot_info,
@@ -5982,25 +6088,27 @@ class afcACE(afcUnit):
                 f"type={inv.get('material')!r} rfid={inv.get('rfid')} "
                 f"nozzle={inv.get('extruder_temp_min')}-{inv.get('extruder_temp_max')}C")
 
-    def _refresh_slot_inventory(self, slot: int) -> None:
+    def _refresh_slot_inventory(self, slot: int) -> bool:
         """
-        Fetch fresh RFID data for a single slot from ACE hardware.
-        (get_filament_info already returns current tag data on this firmware.)
+        Fetch the RFID record the ACE holds for a single slot.
 
         :param slot: 0-based ACE slot index to refresh.
+        :return bool: whether the ACE returned a record and it was stored.
         """
         if (self._ace is None
             or not self._ace.connected):
-            return
+            return False
         if (slot < 0
             or slot >= self.SLOTS_PER_UNIT):
-            return
+            return False
         try:
             info = self._ace.get_filament_info(slot)
             if isinstance(info, dict):
                 self._store_slot_rfid(slot, info)
+                return True
         except Exception as e:
             self.logger.debug(f"ACE {self.name}: slot {slot} RFID refresh failed: {e}")
+        return False
 
     def _clear_slot_inventory(self, slot: int) -> None:
         """
@@ -6073,8 +6181,9 @@ class afcACE(afcUnit):
                         lane.loaded_to_hub = False
                         self._set_hub_state(lane, False)
 
-                # Only a firmware tag read fills the inventory with tag values.
-                if not self._uses_firmware_rfid:
+                # Factory staging can leave a valid-looking record from a
+                # removed spool. At connect, preserve any saved lane material.
+                if not self._uses_firmware_rfid or self._defer_factory_rfid():
                     continue
 
                 # A shared-reader slot's static read can be the neighbour's tag, so
