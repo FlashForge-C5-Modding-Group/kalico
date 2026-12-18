@@ -3359,6 +3359,87 @@ class Creator5PurgeWipeShapeAccelTests(unittest.TestCase):
         board.cmd_purge_wipe_now(command)
         self.assertEqual((self._lines(), command.messages), ([], []))
 
+    def _wipe_now(self, **params):
+        board = self._fixture('printing', position=(276.5, 257., 5.4))
+        board.purge_x, board.purge_y = 276.5, 257.
+        board.measurements = [[15.8, 213.899, 1.4] for _ in range(4)]
+        board.purge_wipe_corners = (263., 251., 273., 257.)
+        command = GCmd(**params)
+        board.cmd_purge_wipe_now(command)
+        return board, command
+
+    def test_wipe_now_one_off_passes_and_fan_time_are_not_saved(self):
+        board, command = self._wipe_now(PASSES=1, FAN_TIME=.5)
+        self.assertEqual(self._lines(), [
+            'SET_FAN_SPEED FAN=fanM106 SPEED=1', 'G4 P500',
+            'G1 X263.0000 Y254.0000 F3000', 'G1 X273.0000 Y254.0000 F5000',
+            'G1 X276.5000 Y257.0000 F3000',
+            Creator5PurgeWipeMotionTests.FAN_BACK])
+        self.assertEqual(command.messages, [])
+        # The saved settings are untouched, so the next wipe is the full one
+        self.assertEqual((board.purge_wipe_passes,
+                          board.purge_wipe_fan_seconds),
+                         (3, MODULE.PURGE_WIPE_FAN_SECONDS))
+        board.gcode.run_script_from_command.assert_not_called()
+
+    def test_wipe_now_rounds_even_passes_up_like_the_saved_setting(self):
+        self._wipe_now(PASSES=2)
+        self.assertEqual(self._lines(),
+                         Creator5PurgeWipeMotionTests.FAN_ON
+                         + Creator5PurgeWipeMotionTests.STROKES
+                         + [Creator5PurgeWipeMotionTests.FAN_BACK])
+
+    def test_wipe_now_fan_time_0_skips_only_the_dwell(self):
+        self._wipe_now(FAN_TIME=0.)
+        self.assertEqual(self._lines(),
+                         ['SET_FAN_SPEED FAN=fanM106 SPEED=1']
+                         + Creator5PurgeWipeMotionTests.STROKES
+                         + [Creator5PurgeWipeMotionTests.FAN_BACK])
+
+    def test_wipe_now_fan_0_leaves_the_part_fan_alone(self):
+        self._wipe_now(FAN=0, FAN_TIME=3.)
+        self.assertEqual(self._lines(), Creator5PurgeWipeMotionTests.STROKES)
+
+    def test_wipe_now_one_off_loops_for_the_circle(self):
+        self.board.purge_wipe_shape = 'circle'
+        self.board.purge_wipe_loops = 30
+        board, command = self._wipe_now(LOOPS=2, FAN=0)
+        moves = [line for line in self._lines() if line.startswith('G1 X')]
+        # 2 loops of straight moves, then back to the purge spot
+        self.assertEqual(len(moves),
+                         2 * MODULE.PURGE_WIPE_CIRCLE_SEGMENTS + 2)
+        self.assertEqual(moves[-1], 'G1 X276.5000 Y257.0000 F3000')
+        self.assertEqual((board.purge_wipe_loops, command.messages), (30, []))
+
+    def test_wipe_now_one_off_shape_is_not_saved(self):
+        # Saved strokes, this wipe round
+        board, command = self._wipe_now(SHAPE='circle', LOOPS=2, FAN=0)
+        moves = [line for line in self._lines() if line.startswith('G1 X')]
+        self.assertEqual(len(moves),
+                         2 * MODULE.PURGE_WIPE_CIRCLE_SEGMENTS + 2)
+        self.assertEqual((board.purge_wipe_shape, command.messages),
+                         ('strokes', []))
+        board.gcode.run_script_from_command.assert_not_called()
+        # Saved circle, this wipe straight
+        self.board.purge_wipe_shape = 'circle'
+        self._wipe_now(SHAPE='STRAIGHT', FAN=0)
+        self.assertEqual(self._lines(), Creator5PurgeWipeMotionTests.STROKES)
+
+    def test_wipe_now_rejects_an_unknown_shape(self):
+        with self.assertRaises(RuntimeError):
+            self._wipe_now(SHAPE='zigzag')
+        self.assertEqual(self._lines(), [])
+
+    def test_guard_checks_the_one_off_shape(self):
+        board = self._fixture('standby')
+        board.purge_x, board.purge_y = 276.5, 257.
+        board.measurements = [[15.8, 213.899, 1.4] for _ in range(4)]
+        board.purge_wipe_corners = (263., 251., 273., 257.)
+        board._purge_wipe_path = mock.Mock(return_value=[(265., 254.)])
+        board._purge_wipe_problem(loops=4, shape='circle')
+        board._purge_wipe_path.assert_called_once_with(
+            (263., 251., 273., 257.), 3, 4, 'circle')
+
 
 class Creator5PurgeWipeShapeSettingsTests(unittest.TestCase):
     """C5_PURGE_WIPE SHAPE/DIAMETER/LOOPS/ACCEL, saved and reloaded."""
