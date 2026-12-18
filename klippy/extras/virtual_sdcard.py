@@ -135,6 +135,10 @@ def creator5_start_command(header, footer=""):
             if creator5_tool_value(density, slots, index) > 0:
                 command += " DENSITY%d=%g" % (
                     index, creator5_tool_value(density, slots, index))
+        retracts = creator5_toolchange_retracts(tools or [tool], slots,
+                                                footer, material_header)
+        for index in sorted(retracts):
+            command += " RETRACT%d=%g" % (index, retracts[index])
         command += " POOP=%g" % poop
     return command
 
@@ -149,6 +153,25 @@ def creator5_poop(*sources):
             grams = float(match.group(1)) if match.group(1) else .05
             return grams if grams > 0 else None
     return None
+
+
+def creator5_toolchange_retracts(tools, slots, *sources):
+    """Each used tool's tool-change retraction (mm), which Orca pushes back
+    out on the tool's first move after a tool change. notower's purge pulls
+    back the same length, so that push only refills the nozzle. A filament's
+    own override wins; else the extruder's setting (one per tool). Tools
+    with neither are left out and notower keeps its own retract."""
+    override = creator5_slot_list(r"filament_retract_length_toolchange",
+                                  *sources)
+    extruder = creator5_slot_list(r"retract_length_toolchange", *sources)
+    retracts = {}
+    for index in tools:
+        value = creator5_tool_value(override, slots, index)
+        if value <= 0 and index < len(extruder):
+            value = extruder[index]
+        if value > 0:
+            retracts[index] = value
+    return retracts
 
 
 def creator5_slot_list(key, *sources):
