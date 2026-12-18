@@ -436,6 +436,12 @@ class Creator5Toolchanger:
         self.lower_bed_on_end_switch = Creator5MiscSwitch(
             self.printer, self.gcode, 'lower_bed_on_end',
             config.getboolean('lower_bed_on_end_default', False))
+        # Dock the attached tool on print cancel (CANCEL_PRINT passes
+        # DOCK=0 to C5_PRINT_STOP when this is off); normal print end still
+        # docks.
+        self.dock_on_cancel_switch = Creator5MiscSwitch(
+            self.printer, self.gcode, 'dock_on_cancel',
+            config.getboolean('dock_on_cancel_default', True))
         # Park the carriage after the print-end dock (C5_PRINT_STOP runs
         # C5_PARK_CARRIAGE when this is on).
         self.park_carriage_on_end_switch = Creator5MiscSwitch(

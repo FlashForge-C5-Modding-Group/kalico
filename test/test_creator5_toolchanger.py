@@ -620,6 +620,18 @@ class Creator5OffsetTests(unittest.TestCase):
         switch.cmd_set(GCmd(VALUE=1))
         self.assertEqual(switch.get_status(0.), {'value': 1.})
 
+    def test_dock_on_cancel_misc_switch_starts_enabled(self):
+        printer, gcode = mock.Mock(), mock.Mock()
+        switch = MODULE.Creator5MiscSwitch(
+            printer, gcode, 'dock_on_cancel', True)
+        printer.add_object.assert_called_once_with(
+            'output_pin dock_on_cancel', switch)
+        self.assertEqual(switch.get_status(0.), {'value': 1.})
+        switch.cmd_set(GCmd(VALUE=0))
+        self.assertEqual(switch.get_status(0.), {'value': 0.})
+        switch.cmd_set(GCmd(VALUE=1))
+        self.assertEqual(switch.get_status(0.), {'value': 1.})
+
     def test_misc_switch_restores_and_saves_fluidd_changes(self):
         printer, gcode = mock.Mock(), mock.Mock()
         printer.lookup_object.return_value = mock.Mock(
