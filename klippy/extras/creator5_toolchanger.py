@@ -1363,8 +1363,15 @@ class Creator5Toolchanger:
     def _raise_z(self):
         toolhead = self.printer.lookup_object('toolhead')
         target = self.safe_z
+        # The by-object state outlives the print until the next file loads.
+        # 'cancelled' still covers CANCEL_PRINT's dock, which runs after
+        # CANCEL_PRINT_BASE.
         sdcard = self.printer.lookup_object('virtual_sdcard', None)
-        if sdcard is not None and sdcard.creator5_by_object:
+        stats = self.printer.lookup_object('print_stats', None)
+        if (sdcard is not None and sdcard.creator5_by_object
+                and stats is not None and stats.get_status(
+                    self.printer.get_reactor().monotonic())['state']
+                in ('printing', 'paused', 'cancelled')):
             # Finished objects can stand above the current layer. Their
             # height is G-code Z (nozzle above the bed); add the current
             # G-code Z offset to get toolhead Z.

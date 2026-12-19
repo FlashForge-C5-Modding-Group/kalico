@@ -1722,7 +1722,8 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._move.assert_called_once_with(z=10., feed=600.)
         self.board._run.assert_called_once_with('M400')
 
-    def _raise_z_board(self, z, by_object, max_z, base_z=-1.5):
+    def _raise_z_board(self, z, by_object, max_z, base_z=-1.5,
+                       state='printing'):
         toolhead = mock.Mock()
         toolhead.get_position.return_value = [10., 20., z, 0.]
         toolhead.get_status.return_value = {
@@ -1730,10 +1731,13 @@ class Creator5OffsetTests(unittest.TestCase):
         sdcard = mock.Mock(creator5_by_object=by_object,
                            creator5_max_z=max_z)
         gcode_move = mock.Mock(base_position=[0., 0., base_z, 0.])
+        stats = mock.Mock()
+        stats.get_status.return_value = {'state': state}
         self.board.printer.lookup_object.side_effect = (
             lambda name, default=None: {
                 'toolhead': toolhead, 'virtual_sdcard': sdcard,
-                'gcode_move': gcode_move}.get(name, default))
+                'gcode_move': gcode_move, 'print_stats': stats}.get(
+                    name, default))
         self.board.by_object_z_clearance = 2.
         self.board.clearance_z_speed = 20.
         self.board._move = mock.Mock()
@@ -1748,6 +1752,23 @@ class Creator5OffsetTests(unittest.TestCase):
         self._raise_z_board(z=3.5, by_object=True, max_z=300.)
         self.board._raise_z()
         self.board._move.assert_called_once_with(z=255., feed=1200.)
+
+    def test_raise_z_by_object_keeps_safe_z_floor(self):
+        self._raise_z_board(z=3.5, by_object=True, max_z=1.)
+        self.board._raise_z()
+        self.board._move.assert_called_once_with(z=10., feed=1200.)
+
+    def test_raise_z_by_object_never_moves_up_to_target(self):
+        self._raise_z_board(z=60., by_object=True, max_z=40.)
+        self.board._raise_z()
+        self.board._move.assert_not_called()
+
+    def test_raise_z_after_by_object_print_uses_safe_z(self):
+        # The finished print's state lingers until the next file loads
+        self._raise_z_board(z=3.5, by_object=True, max_z=40.,
+                            state='complete')
+        self.board._raise_z()
+        self.board._move.assert_called_once_with(z=10., feed=1200.)
 
     def test_raise_z_by_layer_ignores_printed_height(self):
         self._raise_z_board(z=3.5, by_object=False, max_z=40.)
