@@ -93,11 +93,14 @@ class _BedMeshView:
 
 
 def _unique_sorted(coords, key):
-    # dedupe floats by rounded identity, keep raw values
-    seen = {}
-    for p in coords:
-        seen.setdefault(round(key(p), 6), key(p))
-    return sorted(seen.values())
+    # dedupe serpentine float noise (~1e-13) by distance, keep raw values;
+    # rounding can split a value sitting on a rounding half into two
+    # columns. Real lattice spacing is >= 1mm.
+    out = []
+    for v in sorted(key(p) for p in coords):
+        if not out or v - out[-1] > 1e-6:
+            out.append(v)
+    return out
 
 
 class MaskMesh:
@@ -730,8 +733,7 @@ class MaskMesh:
                 probe_path.pop()
             probe_path.append(ref)
         pm.probe_helper.update_probe_points(probe_path, 3)
-        self._plan = {'path': plan['path'], 'fill': plan['fill'],
-                      'base_points': base}
+        self._plan = dict(plan, base_points=base)
         self._last_run = {'masked': True, 'kept': len(plan['path']),
                           'total': len(base)}
         self._stamp_source(source, islands_n, source_note)

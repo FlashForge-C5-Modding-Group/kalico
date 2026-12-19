@@ -10,6 +10,7 @@
 # membership rows follow grid_ys order, columns follow grid_xs order
 # (matching stock bed_mesh row-major base_points).
 
+import bisect
 import math
 
 
@@ -261,16 +262,24 @@ def plan_probe_path(membership):
     return path
 
 
-def coord_lattice(xs, ys, rc):
-    return norm_xy(xs[rc[1]], ys[rc[0]])
+def nearest_index(values, v):
+    """Index of the sorted lattice value nearest v.
+
+    Stock bed_mesh computes the same column twice, as min_x + j*dist and
+    max_x - j*dist, which differ by ~1e-13 (serpentine float noise).
+    Rounding can't collapse that: a value sitting on a rounding half
+    (adaptive bounds like 2.30565 put every column there) rounds to
+    different keys from each side. Snapping to the nearest lattice value
+    always lands on one cell, since real spacing is >= 1mm."""
+    i = bisect.bisect_left(values, v)
+    if i == len(values) or (i and v - values[i - 1] <= values[i] - v):
+        return i - 1
+    return i
 
 
-def norm_xy(x, y):
-    """Canonical key for a lattice coordinate. Stock bed_mesh computes
-    the same column twice via min_x + j*dist and max_x - j*dist, which
-    differ by ~1e-13 (serpentine float noise); 1e-4 rounding collapses
-    that noise while staying far finer than any real spacing (>=1mm)."""
-    return (round(x, 4), round(y, 4))
+def lattice_rc(xs, ys, x, y):
+    """(row, col) of the lattice cell at (x, y)."""
+    return (nearest_index(ys, y), nearest_index(xs, x))
 
 
 def build_fill_plan(base_points, membership, path, grid_xs, grid_ys):
@@ -289,14 +298,15 @@ def build_fill_plan(base_points, membership, path, grid_xs, grid_ys):
     still a convex combination of real probes (no overshoot), but
     accuracy degrades with span — see README 'Fill quality'.
 
-    The returned plan is COORDINATE-keyed (order-agnostic), because stock
-    bed_mesh walks the lattice SERPENTINE, which does NOT match
-    (row, col) list order:
+    The returned plan is keyed by lattice (row, col), and expand_positions
+    snaps each base point to its cell, because stock bed_mesh walks the
+    lattice SERPENTINE, which does NOT match (row, col) list order:
       {'path': [(x, y), ...] in path order,
-       'fill': {(x, y): [anchor (x, y), ...]}}"""
+       'path_rc': [(row, col), ...] in path order,
+       'fill': {(row, col): [anchor (row, col), ...]},
+       'xs': grid_xs, 'ys': grid_ys}"""
     nrows = len(membership)
     ncols = len(membership[0]) if nrows else 0
-    xy = lambda rc: coord_lattice(grid_xs, grid_ys, rc)
     fill = {}
     for r in range(nrows):
         for c in range(ncols):
@@ -307,23 +317,25 @@ def build_fill_plan(base_points, membership, path, grid_xs, grid_ys):
             right = next((cc for cc in range(c + 1, ncols)
                           if membership[r][cc]), None)
             if left is not None and right is not None:
-                fill[xy((r, c))] = [xy((r, left)), xy((r, right))]
+                fill[(r, c)] = [(r, left), (r, right)]
                 continue
             above = next((rr for rr in range(r - 1, -1, -1)
                           if membership[rr][c]), None)
             below = next((rr for rr in range(r + 1, nrows)
                           if membership[rr][c]), None)
             if above is not None and below is not None:
-                fill[xy((r, c))] = [xy((above, c)), xy((below, c))]
+                fill[(r, c)] = [(above, c), (below, c)]
                 continue
             # 2-D IDW over the 4 nearest kept cells
             kept = [(rr, cc) for rr in range(nrows)
                     for cc in range(ncols) if membership[rr][cc]]
-            d0, d1 = xy((r, c))
+            d0, d1 = grid_xs[c], grid_ys[r]
             kept.sort(key=lambda rc: (d0 - grid_xs[rc[1]]) ** 2
                                   + (d1 - grid_ys[rc[0]]) ** 2)
-            fill[xy((r, c))] = [xy(rc) for rc in kept[:4]]
-    return {'path': [xy(rc) for rc in path], 'fill': fill}
+            fill[(r, c)] = kept[:4]
+    return {'path': [(grid_xs[c], grid_ys[r]) for r, c in path],
+            'path_rc': list(path), 'fill': fill,
+            'xs': grid_xs, 'ys': grid_ys}
 
 
 def expand_positions(base_points, plan, positions):
@@ -333,15 +345,16 @@ def expand_positions(base_points, plan, positions):
     run unmodified on its zip/length/isclose checks.
 
     positions: probed z values in `plan['path']` order (len == kept
-    count). Kept cells re-emit their z at the coord-identical (x, y), so
+    count). Kept cells re-emit their z at the base point's own (x, y), so
     stock's isclose(0.5) coord check passes exactly; masked cells carry
     the inverse-distance-weighted mean of their plan anchors."""
-    zmap = {norm_xy(*pt): z for pt, z in zip(plan['path'], positions)}
+    xs, ys = plan['xs'], plan['ys']
+    zmap = dict(zip(plan['path_rc'], positions))
     fill = plan['fill']
     out = []
     for p in base_points:
         xy = (p[0], p[1])
-        key = norm_xy(*xy)
+        key = lattice_rc(xs, ys, *xy)
         if key in zmap:
             out.append([xy[0], xy[1], zmap[key]])
             continue
@@ -355,9 +368,9 @@ def expand_positions(base_points, plan, positions):
                 "mask_geometry: masked cell (%.3f, %.3f) has no fill"
                 " anchors" % xy)
         for a in anchors:
-            d = math.hypot(xy[0] - a[0], xy[1] - a[1])
+            d = math.hypot(xy[0] - xs[a[1]], xy[1] - ys[a[0]])
             w = 1e9 if d <= 1e-9 else 1.0 / d
-            num += w * zmap[norm_xy(*a)]
+            num += w * zmap[a]
             den += w
         out.append([xy[0], xy[1], num / den])
     return out
