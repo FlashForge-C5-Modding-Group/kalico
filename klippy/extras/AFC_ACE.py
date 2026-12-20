@@ -1373,10 +1373,15 @@ class afcACE(afcUnit):
                     self._unload_lane_with_empty_slot(lane, gcmd=gcmd)
                 elif (prep_done
                       and lane.status == AFCLaneState.LOADED
-                      and not lane.tool_loaded
-                      and not lane.loaded_to_hub):
+                      and not lane.tool_loaded):
                     # Loaded over an empty slot with no edge to act on: the spool
-                    # left while slot sync was paused or re-baselining.
+                    # left while slot sync was paused or re-baselining. Staged
+                    # lanes count too, and are in fact the common case:
+                    # _defer_factory_rfid() needs insert_feed_to_toolhead, which
+                    # stages every inserted lane, so excluding them left the one
+                    # configuration that needs this fallback unable to use it.
+                    # The removal path clears the staged and hub state, and
+                    # tool_loaded above still excludes filament in the extruder.
                     try:
                         now = self.afc.reactor.monotonic()
                     except Exception:
@@ -1394,7 +1399,14 @@ class afcACE(afcUnit):
                 and not slot_transient):
                 self._empty_since.pop(lane.name, None)
 
-            if not slot_transient:
+            # Re-baseline, unless the removal branch above declined to act on a
+            # ready -> empty edge because the unit was busy. Recording it then
+            # would consume the edge without acting on it, and the removal
+            # would be lost for good; leaving it lets the next quiet poll see
+            # the edge and dispatch the runout. A re-baselining frame still
+            # records, since replacing a stale baseline is its whole job.
+            if (not slot_transient
+                and (slot_ready or resync_prev or not unit_busy)):
                 self._prev_slot_states[lane.name] = slot_ready
 
     def _unload_lane_with_empty_slot(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
