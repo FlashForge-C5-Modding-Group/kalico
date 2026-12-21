@@ -2194,9 +2194,28 @@ class Creator5Toolchanger:
         if (not afc.function.is_printing() or afc.in_toolchange
                 or afc.error_state):
             return
+        # A runout or another pause already owns stopping the print. Do not
+        # stack a clog error on top of it while the pause is being requested.
+        pause = self.printer.lookup_object('pause_resume', None)
+        if getattr(pause, 'pause_command_sent', False) is True:
+            return
         name = 'extruder' if tool == 0 else 'extruder%d' % tool
         lane = self._afc_lane(afc, name)
-        if lane is None or afc.current is None:
+        if lane is None:
+            afc.error.AFC_error('T%d wheel failure: AFC active lane is unknown'
+                                % tool, gcmd=gcmd)
+            return
+        # The presence switch owns runout and infinite spool, but it is
+        # debounced (debounce_delay, 10 s on a Creator 5) while the wheel
+        # reports a stop after detection_length mm. At a runout the tail has
+        # already left the switch when the wheel stops, but the debounced state
+        # still says present, so judge by the raw switch: empty means runout,
+        # and its handler takes over once the debounce runs out. Check this
+        # before afc.current: a runout switch clears the active lane as it
+        # unloads, so a runout that trips both sensors must defer here.
+        if not self._tool_start_present(lane.extruder_obj):
+            return
+        if afc.current is None:
             afc.error.AFC_error('T%d wheel failure: AFC active lane is unknown'
                                 % tool, gcmd=gcmd)
             return
@@ -2215,14 +2234,6 @@ class Creator5Toolchanger:
             afc.error.AFC_error(
                 'T%d wheel failure: active tool state is inconsistent; '
                 'print paused' % tool, gcmd=gcmd)
-            return
-        # The presence switch owns runout and infinite spool, but it is
-        # debounced (debounce_delay, 10 s on a Creator 5) while the wheel
-        # reports a stop after detection_length mm. At a runout the tail has
-        # already left the switch when the wheel stops, but the debounced state
-        # still says present, so judge by the raw switch: empty means runout,
-        # and its handler takes over once the debounce runs out.
-        if not self._tool_start_present(lane.extruder_obj):
             return
         # The tail may be between the wheel and the switch: look once more
         self._pause_ms(self.clog_confirm_ms)

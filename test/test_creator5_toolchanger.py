@@ -489,6 +489,32 @@ class Creator5OffsetTests(unittest.TestCase):
         lane._perform_infinite_runout.assert_not_called()
         afc.error.AFC_error.assert_not_called()
 
+    def test_wheel_failure_during_runout_switch_defers_to_empty_switch(self):
+        afc = self._afc_tool_fixture()
+        afc.current = None
+        afc.tools['extruder'].tool_start_state = False
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: afc if name == 'AFC' else default)
+        self.board.attached_tool_from_pins = mock.Mock(return_value=0)
+
+        self.board.cmd_wheel_runout(GCmd(TOOL=0))
+
+        afc.error.AFC_error.assert_not_called()
+        self.board.attached_tool_from_pins.assert_not_called()
+
+    def test_wheel_failure_during_requested_pause_is_ignored(self):
+        afc = self._afc_tool_fixture()
+        pause = types.SimpleNamespace(pause_command_sent=True)
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None:
+            afc if name == 'AFC' else pause if name == 'pause_resume' else default)
+        self.board.attached_tool_from_pins = mock.Mock(return_value=0)
+
+        self.board.cmd_wheel_runout(GCmd(TOOL=0))
+
+        afc.error.AFC_error.assert_not_called()
+        self.board.attached_tool_from_pins.assert_not_called()
+
     def test_wheel_failure_with_absent_filament_defers_to_afc_runout(self):
         afc = mock.Mock(current='extruder1', in_toolchange=False,
                         error_state=False)
