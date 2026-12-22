@@ -575,6 +575,9 @@ class VirtualSD:
             self._in_worker_script = was_in_worker_script
         return True
 
+    # Set by exclude_object: takes an excluded object's moves off lines
+    skip_moves = None
+
     def work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
         self.reactor.unregister_timer(self.work_timer)
@@ -694,6 +697,18 @@ class VirtualSD:
                 lines.reverse()
                 self.reactor.pause(self.reactor.NOW)
                 continue
+            if self.skip_moves is not None and not final_line:
+                # Moves of an excluded object
+                size, z = self.skip_moves(lines, next_yield)
+                if size:
+                    self.file_position += size
+                    self.next_file_position = self.file_position
+                    if gcode_move is not None and z > self.creator5_max_z:
+                        self.creator5_max_z = z
+                    if self.reactor.monotonic() >= next_yield:
+                        self.reactor.pause(self.reactor.NOW)
+                        next_yield = self.reactor.monotonic() + 0.010
+                    continue
             # Dispatch command
             self.cmd_from_sd = True
             line = lines.pop()
