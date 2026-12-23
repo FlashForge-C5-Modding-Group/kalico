@@ -720,15 +720,18 @@ class VirtualSD:
                                   + (0 if final_line else 1))
             self.next_file_position = next_file_position
             try:
-                if self.file_position in self.creator5_preloaded_definitions:
+                command = line.lstrip()
+                if not command or command[0] == ";":
+                    # Over a tenth of a sliced file
+                    pass
+                elif self.file_position in self.creator5_preloaded_definitions:
                     pass
                 elif self.auto_creator5_start and creator5_slicer_z_offset(line):
                     logging.warning("Ignoring slicer Z offset in Creator 5 "
                                     "print file: %s", line.strip())
                 else:
                     self.gcode.run_script(line)
-                    stripped = line.lstrip()
-                    if (gcode_move is not None and stripped[:3].upper()
+                    if (gcode_move is not None and command[:3].upper()
                             in ("G0 ", "G1 ", "G2 ", "G3 ")):
                         # Only the file's own moves: tool changes and the
                         # purge bucket trips are macros, not G0-G3 lines
@@ -736,9 +739,9 @@ class VirtualSD:
                              - gcode_move.base_position[2])
                         if z > self.creator5_max_z:
                             self.creator5_max_z = z
-                    if (stripped[:1] in ("C", "c")
+                    if (command[0] in "Cc"
                             and re.match(r"^C5_PRINT_STOP(?:\s|$)",
-                                         stripped.split(";", 1)[0], re.I)):
+                                         command.split(";", 1)[0], re.I)):
                         self.creator5_stop_done = True
             except self.gcode.error as e:
                 error_message = str(e)

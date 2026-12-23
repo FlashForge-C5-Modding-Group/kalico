@@ -606,7 +606,13 @@ class QueryStatusHelper:
                 cres = {}
                 for ri in req_items:
                     rd = res.get(ri, None)
-                    if is_query or rd != lres.get(ri):
+                    if is_query:
+                        cres[ri] = rd
+                        continue
+                    # The same object is unchanged: large ones (configfile,
+                    # gcode) are otherwise compared entry by entry
+                    lrd = lres.get(ri)
+                    if rd is not lrd and rd != lrd:
                         cres[ri] = rd
                 if cres or is_query:
                     cquery[obj_name] = cres

@@ -213,12 +213,13 @@ class VirtualSDEOFTests(unittest.TestCase):
     def test_end_macro_with_and_without_newline(self):
         for suffix in ('', '\n', '\r\n'):
             with self.subTest(suffix=suffix):
-                text = '; unicode: café\nG1 X10\nC5_PRINT_STOP' + suffix
+                text = ('; unicode: café\n\n  ;note\nM117 café\nG1 X10\n'
+                        'C5_PRINT_STOP' + suffix)
                 sd = self.make_sd(text)
                 sd.work_handler(0.)
                 self.assertEqual([c.args[0].strip() for c in
                                   sd.gcode.run_script.call_args_list],
-                                 ['; unicode: café', 'G1 X10', 'C5_PRINT_STOP'])
+                                 ['M117 café', 'G1 X10', 'C5_PRINT_STOP'])
                 self.assertEqual(sd.file_position, len(text.encode()))
                 sd.print_stats.note_complete.assert_called_once()
 
@@ -248,7 +249,7 @@ class VirtualSDEOFTests(unittest.TestCase):
         sd.print_stats.note_complete.assert_not_called()
 
     def test_unterminated_command_across_read_boundary(self):
-        text = ';' + 'x' * 9000 + '\nC5_PRINT_STOP'
+        text = 'M117 ' + 'x' * 9000 + '\nC5_PRINT_STOP'
         sd = self.make_sd(text)
         sd.work_handler(0.)
         self.assertEqual(sd.gcode.run_script.call_count, 2)
@@ -470,7 +471,7 @@ class VirtualSDEOFTests(unittest.TestCase):
             commands[0],
             'C5_PRINT_START TOOL=0 HOTEND=220 BED=0 MATERIAL0=PETG '
             'MATERIAL1=UNKNOWN MATERIAL2=UNKNOWN MATERIAL3=UNKNOWN')
-        self.assertEqual(commands.count(comment), 1)
+        self.assertNotIn(comment, commands)
         self.assertEqual(commands.count('G1 X10'), 1)
         self.assertEqual(commands.count('G1 X20'), 1)
         self.assertEqual(sd.file_position, len(text.encode()))
