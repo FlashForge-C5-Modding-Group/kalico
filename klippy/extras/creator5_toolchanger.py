@@ -1480,17 +1480,37 @@ class Creator5Toolchanger:
         # Wipe on the pad from the purge spot, as after C5_TOOL_PURGE. For
         # macros that purge on their own (notower's G1 E purge never reaches
         # the module's wipe). Does nothing with the purge_wipe switch off.
+        # SHAPE= LOOPS= PASSES= FAN_TIME= change this wipe only and are not
+        # saved, so a wipe on every tool change can differ from the load
+        # wipe. FAN=0 leaves the part fan as it is: no fan time, no full fan.
+        shape = gcmd.get('SHAPE', None)
+        if shape is not None:
+            shape = shape.lower()
+            if shape == 'straight':
+                shape = 'strokes'
+            if shape not in PURGE_WIPE_SHAPES:
+                raise gcmd.error('SHAPE must be STROKES or CIRCLE')
+        loops = gcmd.get_int('LOOPS', None, minval=1, maxval=200)
+        passes = gcmd.get_int('PASSES', None, minval=1, maxval=25)
+        fan_time = gcmd.get_float('FAN_TIME', None, minval=0., maxval=30.)
+        fan = gcmd.get_int('FAN', 1, minval=0, maxval=1)
+        # Odd, as C5_PURGE_WIPE saves it: the last stroke ends nearest the
+        # purge spot
+        if passes is not None and passes % 2 == 0:
+            passes += 1
         switch = self.purge_wipe_switch
         if switch is None or not switch.enabled:
             return
         if not self._at_purge_spot():
             gcmd.respond_info('Not wiping: not at the purge spot')
             return
-        problem = self._purge_wipe_problem()
+        problem = self._purge_wipe_problem(passes=passes, loops=loops,
+                                           shape=shape)
         if problem:
             gcmd.respond_info('Not wiping: %s' % problem)
             return
-        self._purge_wipe(self.purge_wipe_speed)
+        self._purge_wipe(self.purge_wipe_speed, fan=bool(fan), loops=loops,
+                         passes=passes, fan_seconds=fan_time, shape=shape)
 
     def _at_purge_spot(self):
         # G-code position, the same coordinates the bucket moves use
@@ -1599,12 +1619,15 @@ class Creator5Toolchanger:
                     points.append(tuple(point))
         return points
 
-    def _purge_wipe_path(self, corners, passes, loops=None):
+    def _purge_wipe_path(self, corners, passes, loops=None, shape=None):
         # Nozzle points on the pad: back and forth strokes, or loops of a
         # circle whose centre walks the long side of the pad from the end
         # farther from the purge spot to the nearer one. The circle is
         # drawn as straight moves and never wider than the pad's short side.
-        if self.purge_wipe_shape != 'circle':
+        # shape and loops default to the saved settings.
+        if shape is None:
+            shape = self.purge_wipe_shape
+        if shape != 'circle':
             return self._purge_wipe_strokes(corners, passes)
         low = [min(corners[0], corners[2]), min(corners[1], corners[3])]
         high = [max(corners[0], corners[2]), max(corners[1], corners[3])]
@@ -1633,7 +1656,8 @@ class Creator5Toolchanger:
             points.append((round(point[0], 4), round(point[1], 4)))
         return points
 
-    def _purge_wipe_problem(self, corners=None, passes=None):
+    def _purge_wipe_problem(self, corners=None, passes=None, loops=None,
+                            shape=None):
         # Why the pad at these corners can't be wiped, or None. Runs when
         # the corners are saved, when the switch goes on and before a wipe.
         if corners is None:
@@ -1690,7 +1714,7 @@ class Creator5Toolchanger:
         # (C5_LEAVE_PURGE_BUCKET), then to the approach point. Moves are
         # straight lines, so with every point on the pad, every leg stays on
         # the pad or between the purge spot, the pad and the approach point.
-        strokes = self._purge_wipe_path(corners, passes)
+        strokes = self._purge_wipe_path(corners, passes, loops, shape)
         spot = (self.purge_x, self.purge_y)
         leave = ([(self.purge_x - self.purge_exit_x, self.purge_y)]
                  if self.purge_exit_x > 0. else [])
@@ -1822,13 +1846,19 @@ class Creator5Toolchanger:
             gcmd.respond_info('Passes set to %d (must be odd).' % passes)
         gcmd.respond_info(self._purge_wipe_summary())
 
-    def _purge_wipe(self, speed, fan=True, loops=None):
+    def _purge_wipe(self, speed, fan=True, loops=None, passes=None,
+                    fan_seconds=None, shape=None):
         # From the purge spot over the whole pad and back to the purge spot,
         # so the head leaves from there as after any purge. The caller is at
         # the purge spot and the guard has passed. X/Y only, except lowering
-        # the bed to Z2 when the nozzle is closer.
-        strokes = self._purge_wipe_path(self.purge_wipe_corners,
-                                        self.purge_wipe_passes, loops)
+        # the bed to Z2 when the nozzle is closer. loops, passes, shape and
+        # fan_seconds default to the saved settings.
+        if passes is None:
+            passes = self.purge_wipe_passes
+        if fan_seconds is None:
+            fan_seconds = self.purge_wipe_fan_seconds
+        strokes = self._purge_wipe_path(self.purge_wipe_corners, passes, loops,
+                                        shape)
         z = self.printer.lookup_object('gcode_move').get_status()[
             'gcode_position'][2]
         if z < PURGE_WIPE_MIN_Z:
@@ -1851,8 +1881,8 @@ class Creator5Toolchanger:
             if restore is not None:
                 # Hardens the purged strand so the pad can knock it off
                 self._run('SET_FAN_SPEED FAN=%s SPEED=1' % PURGE_WIPE_FAN)
-                if self.purge_wipe_fan_seconds > 0.:
-                    self._run('G4 P%d' % (self.purge_wipe_fan_seconds * 1000))
+                if fan_seconds > 0.:
+                    self._run('G4 P%d' % (fan_seconds * 1000))
             if accel is not None:
                 self._run('SET_VELOCITY_LIMIT ACCEL=%.0f'
                           % self.purge_wipe_accel)
