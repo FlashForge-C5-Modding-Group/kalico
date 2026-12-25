@@ -1269,7 +1269,10 @@ class MCUStatsHelper:
         self._get_status_info["mcu_build_versions"] = build_versions
         self._get_status_info["mcu_constants"] = msgparser.get_constants()
         self._get_status_info["mcu_kconfig"] = msgparser.get_kconfig()
-        if app in ("Klipper", "Danger-Klipper"):
+        if (
+            app in ("Klipper", "Danger-Klipper")
+            and not self._mcu.ignore_reflash_warning
+        ):
             pconfig = self._printer.lookup_object("configfile")
             pconfig.runtime_warning(
                 f"MCU {self._name!r} currently has firmware compiled for {app} (version {version})."
@@ -1577,6 +1580,11 @@ class MCU:
         self._config_helper = MCUConfigHelper(self, self._conn_helper)
         self._stats_helper = MCUStatsHelper(self, self._conn_helper)
         printer.load_object(config, "error_mcu")
+
+        # For mcus that run their own firmware instead of Kalico's
+        self.ignore_reflash_warning = config.getboolean(
+            "ignore_reflash_warning", False
+        )
 
         # noncritical mcus
         self.is_non_critical = config.getboolean("is_non_critical", False)

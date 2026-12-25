@@ -64,6 +64,11 @@ serial:
 #   Setting this to True will allow the mcu to be disconnected and
 #   reconnected at will without errors. Helpful for USB-accelerometer boards
 #   and USB/CAN-probes
+#ignore_reflash_warning: False
+#   Setting this to True hides the warning that this mcu has firmware
+#   compiled for Klipper and should be re-flashed. Only use it for a device
+#   that runs its own firmware and must not be flashed with Kalico. Other
+#   warnings, and other mcus, are not affected. The default is False.
 ```
 
 ### [mcu my_extra_mcu]
