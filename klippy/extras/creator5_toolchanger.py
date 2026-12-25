@@ -1415,6 +1415,17 @@ class Creator5Toolchanger:
             self._move(x=self.approach_x, feed=feed)
             self._move(y=y, feed=feed)
 
+    def return_route(self, start, end):
+        # The X/Y points from start to end, in machine coordinates, for AFC's
+        # way back after a change. Outboard of approach_x (the docks, the
+        # purge spot) the head only moves along X, never past a docked tool;
+        # inboard of it the way is one straight line.
+        route = []
+        if abs(end[1] - start[1]) > .01:
+            route = [[self.approach_x, y] for x, y in (start[:2], end[:2])
+                     if x > self.approach_x + .001]
+        return route + [list(end[:2])]
+
     def _raise_z(self):
         toolhead = self.printer.lookup_object('toolhead')
         if toolhead.get_position()[2] < self.safe_z:
