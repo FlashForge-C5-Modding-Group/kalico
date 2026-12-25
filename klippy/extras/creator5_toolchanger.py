@@ -144,6 +144,8 @@ class Creator5Toolchanger:
     # The toolhead start delay to put back once AFC's return move after a
     # change has started (see _with_motion)
     _pending_start_delay = None
+    # None until the config is read: full speed
+    gentle_toolchange_switch = None
     # Purge wipe settings; saved values are loaded at klippy:ready
     purge_wipe_switch = None
     purge_wipe_corners = PURGE_WIPE_PAD   # (x1, y1, x2, y2), G-code X/Y
@@ -472,6 +474,18 @@ class Creator5Toolchanger:
         self.dock_on_cancel_switch = Creator5MiscSwitch(
             self.printer, self.gcode, 'dock_on_cancel',
             config.getboolean('dock_on_cancel_default', True))
+        # Softer tool changes, about a second longer: these cap the
+        # speeds and the acceleration above, which are used in full when off.
+        self.gentle_toolchange_speed = config.getfloat(
+            'gentle_toolchange_speed', 250., above=0.)
+        # Into and out of the holders, against the heads
+        self.gentle_toolchange_contact_speed = config.getfloat(
+            'gentle_toolchange_contact_speed', 60., above=0.)
+        self.gentle_toolchange_accel = config.getfloat(
+            'gentle_toolchange_accel', 10000., above=0.)
+        self.gentle_toolchange_switch = Creator5MiscSwitch(
+            self.printer, self.gcode, 'gentle_toolchange',
+            config.getboolean('gentle_toolchange_default', False))
         # Park the carriage after the print-end dock (C5_PRINT_STOP runs
         # C5_PARK_CARRIAGE when this is on).
         self.park_carriage_on_end_switch = Creator5MiscSwitch(
@@ -649,6 +663,20 @@ class Creator5Toolchanger:
         if current_z < self.lower_bed_z - .001:
             self._move(z=self.lower_bed_z, feed=self.lower_bed_speed * 60.)
 
+    def _gentle(self):
+        switch = self.gentle_toolchange_switch
+        return switch is not None and switch.enabled
+
+    def _travel_speed(self, speed):
+        """A tool change's speed (mm/s) where nothing is touched."""
+        return (min(speed, self.gentle_toolchange_speed) if self._gentle()
+                else speed)
+
+    def _contact_speed(self, speed):
+        """The same into a holder, and out of it with a head."""
+        return (min(speed, self.gentle_toolchange_contact_speed)
+                if self._gentle() else speed)
+
     def cmd_park_carriage(self, gcmd):
         """Move the carriage inboard of the docks, then to park_x/park_y."""
         self._preflight(gcmd, axes='xy')
@@ -659,7 +687,7 @@ class Creator5Toolchanger:
                 and low.y <= self.park_y <= high.y):
             raise gcmd.error('Park position X%.1f Y%.1f is outside the axis '
                              'limits' % (self.park_x, self.park_y))
-        feed = self.clear_travel_speed * 60.
+        feed = self._travel_speed(self.clear_travel_speed) * 60.
 
         def move():
             # Beside the docks, clear them in X before moving in Y, the way
@@ -2029,7 +2057,7 @@ class Creator5Toolchanger:
 
     def _dock(self, gcmd, tool, raise_z=True):
         x, y = self.docks[tool]
-        clear_feed = self.clear_travel_speed * 60.
+        clear_feed = self._travel_speed(self.clear_travel_speed) * 60.
         if self.persist_babystep and self._printing():
             self._persist_babystep(gcmd, tool)
         self._leave_bucket()
@@ -2043,7 +2071,7 @@ class Creator5Toolchanger:
         self._run('SET_GCODE_OFFSET X=0 Y=0 MOVE=0')
         if raise_z:
             self._raise_z()
-        approach_feed = self.dock_approach_speed * 60.
+        approach_feed = self._contact_speed(self.dock_approach_speed) * 60.
         approaches = self.dock_seat_retries + 1
         seated, mounted = self._approach_dock(gcmd, tool, x, y, clear_feed,
                                               approach_feed, approaches)
@@ -2067,7 +2095,7 @@ class Creator5Toolchanger:
         self._mark('unlocked')
         self._pause_ms(self.release_latch_wait_ms)
         self._move(x=self.approach_x,
-                   feed=self.departure_speed * 60.)
+                   feed=self._travel_speed(self.departure_speed) * 60.)
         self._verify(gcmd, None, parked=tool)
         self._mark('dock verified')
         # _dock() is AFC's custom_unselect command (bypassing its own
@@ -2125,7 +2153,7 @@ class Creator5Toolchanger:
 
     def _pickup(self, gcmd, tool, raise_z=True):
         x, y = self.docks[tool]
-        clear_feed = self.clear_travel_speed * 60.
+        clear_feed = self._travel_speed(self.clear_travel_speed) * 60.
         # Establish a calibrated, positive nozzle clearance before the latch
         # can make the tool physically attached.  Print-specific thermal Z
         # compensation is applied later by C5_AUTO_NOZZLE_Z, or here for a
@@ -2147,8 +2175,10 @@ class Creator5Toolchanger:
                 self._run('MOTOR_RELEASE')
                 self._pause_ms(self.release_latch_wait_ms)
             self._move(x=self.pre_dock_x,
-                       feed=self.pickup_predock_speed * 60.)
-            self._move(x=x, feed=self.pickup_latch_speed * 60.)
+                       feed=self._travel_speed(self.pickup_predock_speed)
+                       * 60.)
+            self._move(x=x, feed=self._contact_speed(self.pickup_latch_speed)
+                       * 60.)
             self._run('M400')
             # Lock only once the carriage has settled on the head: stopping
             # hard against it, the mount switch can close on first contact.
@@ -2165,7 +2195,7 @@ class Creator5Toolchanger:
             self._run('MOTOR_GRAB')
             slow_distance = min(self.pullback, self.pullback_slow_distance)
             self._move(x=x - slow_distance,
-                       feed=self.pullback_speed * 60.)
+                       feed=self._contact_speed(self.pullback_speed) * 60.)
             if self.pullback > slow_distance:
                 self._move(x=x - self.pullback, feed=clear_feed)
             self._run('MOTOR_GRAB2')
@@ -2183,7 +2213,8 @@ class Creator5Toolchanger:
         # toward the docks.
         if x - self.pullback > self.approach_x:
             self._move(x=self.approach_x,
-                       feed=self.pickup_departure_speed * 60.)
+                       feed=self._travel_speed(self.pickup_departure_speed)
+                       * 60.)
 
     def _handle_sync_print_time(self, curtime, est_print_time, print_time):
         # The first restart after a change is AFC's return move: let it use
@@ -2209,7 +2240,10 @@ class Creator5Toolchanger:
         completed = False
         try:
             self._run('G90')
-            self._run('SET_VELOCITY_LIMIT ACCEL=%.0f' % (accel or self.pickup_accel))
+            accel = accel or self.pickup_accel
+            if self._gentle():
+                accel = min(accel, self.gentle_toolchange_accel)
+            self._run('SET_VELOCITY_LIMIT ACCEL=%.0f' % accel)
             if self.pickup_minimum_cruise_ratio is not None and old_mcr is not None:
                 self._run('SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=%.3f'
                           % self.pickup_minimum_cruise_ratio)
@@ -2484,7 +2518,7 @@ class Creator5Toolchanger:
             extruder = 'extruder' if tool == 0 else 'extruder%d' % tool
             self._run('ACTIVATE_EXTRUDER EXTRUDER=%s' % extruder)
             self._restore_pressure_advance(extruder)
-            if self.post_select_accel is not None:
+            if self.post_select_accel is not None and not self._gentle():
                 self._run('SET_VELOCITY_LIMIT ACCEL=%.0f'
                           % self.post_select_accel)
             self.active = tool
@@ -2501,7 +2535,9 @@ class Creator5Toolchanger:
         self._tc_marks = [('start', self.printer.get_reactor().monotonic())]
         try:
             self._with_motion(gcmd, change,
-                              final_accel=self.post_select_accel)
+                              # gentle: the way back at the print's own
+                              final_accel=None if self._gentle()
+                              else self.post_select_accel)
             self._mark('done')
             marks = self._tc_marks
             logging.info('Creator 5 toolchange T%s->T%d: %.3fs (%s)' % (
@@ -3832,7 +3868,7 @@ class Creator5Toolchanger:
                 'prep_approach_y': self.prep_approach_y,
                 'purge_retract': PURGE_RETRACT_MM,
                 # mm/s, for RESUME's return to the print
-                'travel_speed': self.clear_travel_speed,
+                'travel_speed': self._travel_speed(self.clear_travel_speed),
                 # Purge wipe pad (G-code X/Y), its stroke count and speed
                 # (mm/min), and where a pad may go
                 'purge_wipe_x1': corners[0], 'purge_wipe_y1': corners[1],

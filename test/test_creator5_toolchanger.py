@@ -1029,6 +1029,64 @@ class Creator5OffsetTests(unittest.TestCase):
         ])
         board._pause_ms.assert_any_call(1800)
 
+    def _changing_board(self, gentle):
+        board = self.board
+        board.approach_x, board.pre_dock_x = 250., 292.
+        board.pullback, board.pullback_slow_distance = 60., 20.
+        board.dock_predock_offset = 6.
+        board.dock_approach_speed = board.pickup_latch_speed = 90.
+        board.pickup_predock_speed = board.departure_speed = 600.
+        board.pullback_speed = 160.
+        board.release_latch_wait_ms = board.pickup_latch_wait_ms = 0
+        board.pickup_accel, board.post_select_accel = 30000., 30000.
+        board.pickup_minimum_cruise_ratio = None
+        board.toolchange_start_delay = .1
+        board.gentle_toolchange_switch = mock.Mock(enabled=gentle)
+        board.gentle_toolchange_speed = 250.
+        board.gentle_toolchange_contact_speed = 60.
+        board.gentle_toolchange_accel = 10000.
+        board._button = mock.Mock(return_value=True)
+        board._raise_z = board._apply_offsets = mock.Mock()
+        board._verify = mock.Mock()
+        board._pause_ms = mock.Mock()
+        board._move, board._run = mock.Mock(), mock.Mock()
+        return board
+
+    def test_gentle_toolchange_caps_every_dock_and_pickup_speed(self):
+        for gentle, fast, contact, pull in ((False, 36000., 5400., 9600.),
+                                            (True, 15000., 3600., 3600.)):
+            with self.subTest(gentle=gentle):
+                board = self._changing_board(gentle)
+                board._dock(GCmd(), 0)
+                self.assertEqual(
+                    [call.kwargs['feed'] for call in board._move.call_args_list],
+                    [fast, fast, fast, contact, fast])
+                board._move.reset_mock()
+                board._pickup(GCmd(), 1)
+                self.assertEqual(
+                    [call.kwargs['feed'] for call in board._move.call_args_list],
+                    [fast, fast, fast, contact, pull, fast])
+
+    def test_gentle_toolchange_never_speeds_a_slower_config_up(self):
+        board = self._changing_board(True)
+        self.assertEqual(board._travel_speed(80.), 80.)
+        self.assertEqual(board._contact_speed(20.), 20.)
+
+    def test_gentle_toolchange_caps_acceleration_and_gives_the_prints_back(self):
+        for gentle, given, during in ((False, None, 30000), (True, None, 10000),
+                                      (True, 20000., 10000), (True, 2000., 2000)):
+            with self.subTest(gentle=gentle, given=given):
+                board = self._changing_board(gentle)
+                toolhead = board.printer.lookup_object.return_value
+                toolhead.get_max_velocity.return_value = (600., 12000.)
+                toolhead.buffer_time_start = .25
+                board._with_motion(GCmd(), lambda: None, accel=given)
+                self.assertEqual(
+                    [call.args[0] for call in board._run.call_args_list
+                     if 'ACCEL' in call.args[0]],
+                    ['SET_VELOCITY_LIMIT ACCEL=%d' % during,
+                     'SET_VELOCITY_LIMIT ACCEL=12000.0000'])
+
     def test_pickup_uses_fast_travel_only_after_latch_clearance(self):
         board = self.board
         board.approach_x, board.pre_dock_x = 250., 280.
