@@ -16,6 +16,9 @@
 #define C5_CAPTURE_TIMEOUT_US 5000
 #define C5_STABILITY_TIME_US 2000000
 #define C5_LARGE_DELTA 150
+// Samples in the moderate band before the reference re-zeros (stock 2.0.2;
+// 2.0.1 used 200), so a slowly building contact is not tared away
+#define C5_MODERATE_HOLD 500
 #define C5_PA_SAMPLE_COUNT 2000
 
 struct c5_detector {
@@ -185,7 +188,7 @@ c5_select_calibration(uint32_t sample)
     if (difference <= C5_LARGE_DELTA) {
         eboard.moderate_count++;
         eboard.large_count = 0;
-        if (eboard.moderate_count == 200) {
+        if (eboard.moderate_count == C5_MODERATE_HOLD) {
             eboard.moderate_count = 0;
             eboard.baseline = sample;
             eboard.reference = sample;

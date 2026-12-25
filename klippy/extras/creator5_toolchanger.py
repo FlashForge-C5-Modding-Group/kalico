@@ -247,6 +247,10 @@ class Creator5Toolchanger:
         self._stock_pin_approach_z = None
         self._offset_batch_active = False
         self.safe_z = config.getfloat('safe_z', 10., above=0.)
+        # Print by object: tool changes also clear the tallest printed
+        # height by this much, like PAUSE does.
+        self.by_object_z_clearance = config.getfloat(
+            'by_object_z_clearance', 2., minval=0.)
         self.offset_calibration_lift = config.getfloat(
             'offset_calibration_lift', 3., above=0.)
         self.offset_calibration_lift_speed = config.getfloat(
@@ -1417,8 +1421,28 @@ class Creator5Toolchanger:
 
     def _raise_z(self):
         toolhead = self.printer.lookup_object('toolhead')
-        if toolhead.get_position()[2] < self.safe_z:
-            self._move(z=self.safe_z,
+        target = self.safe_z
+        # The by-object state outlives the print until the next file loads.
+        # 'cancelled' still covers CANCEL_PRINT's dock, which runs after
+        # CANCEL_PRINT_BASE.
+        sdcard = self.printer.lookup_object('virtual_sdcard', None)
+        stats = self.printer.lookup_object('print_stats', None)
+        if (sdcard is not None and sdcard.creator5_by_object
+                and stats is not None and stats.get_status(
+                    self.printer.get_reactor().monotonic())['state']
+                in ('printing', 'paused', 'cancelled')):
+            # Finished objects can stand above the current layer. Their
+            # height is G-code Z (nozzle above the bed); add the current
+            # G-code Z offset to get toolhead Z.
+            base_z = self.printer.lookup_object(
+                'gcode_move').base_position[2]
+            z_max = toolhead.get_status(
+                self.printer.get_reactor().monotonic())['axis_maximum'].z
+            target = max(target, min(sdcard.creator5_max_z + base_z
+                                     + self.by_object_z_clearance,
+                                     z_max - 1.))
+        if toolhead.get_position()[2] < target:
+            self._move(z=target,
                        feed=self.clearance_z_speed * 60.)
 
     def _lift_after_offset_calibration(self, gcmd):
