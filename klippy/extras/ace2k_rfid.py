@@ -79,12 +79,12 @@ try:
         LANES,
         SLOW_REPORT_S,
         NoAnswerError,
+        UnitOffline,
         ask,
         check_lane,
         constant_or_none,
         probe_format,
         refuse_format,
-        subscribe_response,
     )
 except ImportError:  # the host tests put klippy/extras on the path and import by bare name
     from ace2k_feed_motion import (  # type: ignore[import-not-found, no-redef]
@@ -102,12 +102,12 @@ except ImportError:  # the host tests put klippy/extras on the path and import b
         LANES,
         SLOW_REPORT_S,
         NoAnswerError,
+        UnitOffline,
         ask,
         check_lane,
         constant_or_none,
         probe_format,
         refuse_format,
-        subscribe_response,
     )
 
 try:
@@ -133,12 +133,15 @@ if TYPE_CHECKING:
         QueryCommand,
         Record,
     )
+    from .ace2k_link import Link
     from .ace2k_tags.base import Chip, SpoolRecord, Step, TagFormat
     from .ace2k_units import Units
 
     class UnitProto(Protocol):
         """The unit (``ace2k.Ace2k``) that the tag reader belongs to."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def mcu(self) -> MCU: ...
         @property
@@ -281,6 +284,8 @@ class Ace2kRfid:
         # the budget for a move.
         self.feed = unit.feed
         self.mcu = unit.mcu  # the MCU of the unit, resolved once from `mcu:` in its section
+        self.link = unit.link
+        self.unit_reset = True  # it was configured, and its tags are not seeded since (_seed_all)
         self.section = config.get_name()
         lo, hi = SEARCH_RANGE_MM
         self.search_mm = config.getfloat("rfid_search_mm", None, minval=lo, maxval=hi)
@@ -340,7 +345,7 @@ class Ace2kRfid:
         self.timer = self.reactor.register_timer(self._session_timeout)
         # The in-use mask, the lanes set by hand and the confirmation numbers (see its module).
         self.attrib = TagAttribution(config, unit)
-        self.mcu.register_config_callback(self._build_config)
+        self.link.configure(self._build_config)
         self.printer.register_event_handler("klippy:connect", self._on_connect)
         self.printer.register_event_handler("klippy:ready", self._on_ready)
         self.printer.register_event_handler("ace2k:feed_event", self._feed_event)
@@ -357,6 +362,7 @@ class Ace2kRfid:
     # --- configuration -------------------------------------------------------------------
 
     def _build_config(self) -> None:
+        self.unit_reset = True
         self.report_cmd = None
         verdict, detail = probe_format(self.mcu, READ_FMT)
         if verdict == "differs" and probe_format(self.mcu, READ_FMT_UNKEYED)[0] == "ok":
@@ -418,7 +424,7 @@ class Ace2kRfid:
                 raise refuse_format(
                     self.printer, self.section, fmt, (verdict, detail), self.read_fmt
                 )
-            subscribe_response(self.mcu, handler, fmt)
+            self.link.subscribe(handler, fmt)
         # Built once. Every step, session end, read and forget reuses them.
         self.step_cmd = self.mcu.lookup_command(STEP_FMT)
         self.done_cmd = self.mcu.lookup_command(DONE_FMT)
@@ -429,7 +435,34 @@ class Ace2kRfid:
     def resend_reports(self) -> None:
         """Ask again for the state report, at its period. Without the reader binding: nothing."""
         if self.report_cmd is not None:
-            self.report_cmd.send([self.mcu.seconds_to_clock(REPORT_S)])
+            self.link.tell(self.report_cmd, [self.mcu.seconds_to_clock(REPORT_S)])
+
+    def link_lost(self) -> None:
+        """Drop the sessions and wake every waiter, as the link has dropped. A read tag stays."""
+        self.sessions.clear()
+        self.dump_next.clear()
+        self.field = None
+        for lane in self.lanes:
+            if lane["state"] != "read":
+                lane["state"] = None
+        self.attrib.link_lost()
+        for waiters in (self.waiters, self.move_waiters):
+            while waiters:
+                waiters.popitem()[1].complete(None)
+
+    def link_back(self) -> None:
+        """Take the tags up again, and send the mask of the lanes in use.
+
+        A lane that the unit still holds read with the same tag keeps its record. After a power
+        cycle of the unit, any other lane goes the way of a restart: its record counts as one from
+        before (see _restore). A unit that kept running knows better: a lane that it no longer
+        holds read has lost that spool, and its record goes."""
+        if not self.present:
+            return
+        self.attrib.link_back()
+        if self.unit_reset:
+            self.kept.take_all_as_before()
+        self._seed_all(again=True)
 
     def _on_connect(self) -> None:
         """Build the list of brands from the [ace2k_tag] sections that Klipper loaded."""
@@ -466,11 +499,16 @@ class Ace2kRfid:
         A lane that was read takes the cached record of its UID. If there is none, the lane is
         forgotten, so that its next move reads the tag again.
         """
+        self._seed_all(again=False)
+        return self.reactor.NEVER
+
+    def _seed_all(self, *, again: bool) -> None:
+        """Seed the lanes (see _seed_lanes), ``again`` for a return of the link (see link_back)."""
         for lane in range(LANES):
             try:
-                params = ask(
-                    self.printer, self.mcu, self.lane_query, [lane], f"lane {lane + 1} tag state"
-                )
+                params = ask(self.link, self.lane_query, [lane], f"lane {lane + 1} tag state")
+            except UnitOffline:
+                return
             except NoAnswerError as e:
                 # A lost answer must not take the reactor down from this timer. The lane stays
                 # unknown until its next report, and its cached record is not restored.
@@ -483,12 +521,22 @@ class Ace2kRfid:
                 continue
             state = STATE_NAMES.get(params["state"], params["state"])
             self.lanes[lane]["state"] = state
+            uid = bytes(params["uid"]).hex().upper()
+            if again:
+                status = self.lanes[lane]
+                if state == "read" and status["record"] is not None and status["uid"] == uid:
+                    continue
+                if not self.unit_reset:
+                    if state == "pending" and status["source"] == "restored":
+                        continue  # it was pending before the drop too, set by hand (_restore)
+                    self.kept.set(lane, None, save=False)
+                status.update(uid=None, source=None, record=None)
             if state == "read":
-                self._seed_read(lane, bytes(params["uid"]).hex().upper())
+                self._seed_read(lane, uid)
             else:
                 self._restore(lane)
         self.kept.save()  # one write for the four lanes
-        return self.reactor.NEVER
+        self.unit_reset = False
 
     def _seed_read(self, lane: int, uid: str) -> None:
         """Seed a lane that the unit holds read, after a restart that kept the unit running.
@@ -506,8 +554,11 @@ class Ace2kRfid:
         elif kept is not None and kept.get("uid") == uid:
             self._take_kept(lane, kept)
         else:
-            self.attrib.forget_unless_held(lane, lambda: self.forget_cmd.send([lane]))
+            self.attrib.forget_unless_held(lane, lambda: self._tell_forget(lane))
             self._set_record(lane, None, None, None, save=False)
+
+    def _tell_forget(self, lane: int) -> None:
+        self.link.tell(self.forget_cmd, [lane])
 
     def _restore(self, lane: int) -> None:
         """Give a pending lane with no record its kept read, after a restart.
@@ -639,21 +690,21 @@ class Ace2kRfid:
                 self._settle_search(i)
             self.field = field
 
-        self.reactor.register_async_callback(apply)
+        self.link.later(apply)
 
     def _handle_tag(self, params: Params) -> None:
         lane, sid = params["lane"], params["session"]
         chip = base.Chip(uid=bytes(params["uid"]), atqa=params["atqa"], sak=params["sak"])
-        self.reactor.register_async_callback(lambda _e: self._session_start(lane, sid, chip))
+        self.link.later(lambda _e: self._session_start(lane, sid, chip))
 
     def _handle_data(self, params: Params) -> None:
         args = (params["lane"], params["session"], params["block"], params["status"])
         payload = bytes(params["data"])
-        self.reactor.register_async_callback(lambda _e: self._session_data(*args, payload))
+        self.link.later(lambda _e: self._session_data(*args, payload))
 
     def _handle_event(self, params: Params) -> None:
         lane, kind = params["lane"], params["kind"]
-        self.reactor.register_async_callback(lambda _e: self._lane_event(lane, kind))
+        self.link.later(lambda _e: self._lane_event(lane, kind))
 
     def _lane_event(self, lane: int, kind: int) -> None:
         if kind != KIND_AMBIGUOUS:
@@ -737,7 +788,8 @@ class Ace2kRfid:
         s.step = step
         s.retried = retry
         s.expected = step.blocks if step.op == base.OP_NTAG else bin(step.blocks).count("1")
-        self.step_cmd.send([s.lane, s.sid, step.op, step.arg, step.blocks, step.key])
+        data = [s.lane, s.sid, step.op, step.arg, step.blocks, step.key]
+        self.link.tell(self.step_cmd, data)  # on a drop, link_lost drops the session
         s.deadline = self.reactor.monotonic() + STEP_TIMEOUT_S
         self.reactor.update_timer(self.timer, self._next_deadline())
 
@@ -828,7 +880,7 @@ class Ace2kRfid:
             self._set_record(s.lane, uid, "cached", status["record"])
 
     def _finish(self, s: _Session, record: SpoolRecord, source: str, fmt_name: str) -> None:
-        self.done_cmd.send([s.lane, s.sid, 1])
+        self.link.tell(self.done_cmd, [s.lane, s.sid, 1])
         self._end(s)
         rec = record.as_dict()
         self._set_record(s.lane, record.uid, source, rec, save=False)
@@ -858,7 +910,7 @@ class Ace2kRfid:
 
         The lane takes the cached record of the UID, if there is one.
         """
-        self.done_cmd.send([s.lane, s.sid, 0])
+        self.link.tell(self.done_cmd, [s.lane, s.sid, 0])
         if s.dump:
             self._dump(s, "none")
         self._end(s)
@@ -987,6 +1039,7 @@ class Ace2kRfid:
         timeout = PROBE_TIMEOUT_S if not move else self._move_timeout(self._search_mm())
         assert completion is not None  # waited: WAIT=1
         result = completion.wait(self.reactor.monotonic() + timeout, None)
+        self.link.check()  # a drop wakes it too (link_lost)
         if lane not in self.sessions:
             # No session took the request (a dead reader, no tag, or the timeout). A later automatic
             # read must not write a dump that nobody asked for.
@@ -1018,6 +1071,7 @@ class Ace2kRfid:
         RuntimeError if the firmware has no tag reader, or if the unit refuses (the message names
         the reason). It raises NoAnswerError, a kind of RuntimeError, if the unit does not answer.
         """
+        self.link.check()
         check_lane(lane_index, f"ace2k: lane index %s outside 0..{LANES - 1}")
         if not self.present:
             raise RuntimeError("ace2k: firmware built without CONFIG_ACE2K_RFID_READ")
@@ -1048,9 +1102,7 @@ class Ace2kRfid:
                 seq = self.read_seq[lane] = self.read_seq[lane] % SEQ_MAX + 1
             data.append(seq)
         try:
-            params: Params = ask(
-                self.printer, self.mcu, self.read_query, data, f"lane {lane + 1} tag read"
-            )
+            params: Params = ask(self.link, self.read_query, data, f"lane {lane + 1} tag read")
         except NoAnswerError:
             motion.tag_search = was_search
             raise
@@ -1081,9 +1133,7 @@ class Ace2kRfid:
         If the load did not end as loaded, say how it ended. An error kind is reported as an error.
         """
         try:
-            params = ask(
-                self.printer, self.mcu, self.lane_query, [lane], f"lane {lane + 1} tag state"
-            )
+            params = ask(self.link, self.lane_query, [lane], f"lane {lane + 1} tag state")
         except NoAnswerError as e:
             raise gcmd.error(str(e)) from None
         state = STATE_NAMES.get(params["state"], params["state"])
@@ -1105,7 +1155,7 @@ class Ace2kRfid:
     def cmd_ACEK_RFID_FORGET(self, gcmd: GCodeCommand) -> None:
         self._require(gcmd)
         lane = self._lane(gcmd)
-        self.forget_cmd.send([lane])
+        self.link.order(self.forget_cmd, [lane])
         self.attrib.forget_by_hand(lane)  # the unit clears its mark with the forget
         self._set_record(lane, None, None, None)
         gcmd.respond_info(f"ace2k: lane {lane + 1} tag forgotten")

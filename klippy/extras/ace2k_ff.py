@@ -136,6 +136,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
 if TYPE_CHECKING:
     from .ace2k_feed_motion import LaneMotion
     from .ace2k_klipper_types import MCU, Command, Config, LaneStatus, Printer, ToolheadMove
+    from .ace2k_link import Link
     from .ace2k_units import Key, Units
     from .ace2k_units import UnitProto as CoordinatedUnit
 
@@ -151,6 +152,8 @@ if TYPE_CHECKING:
     class FeedProto(Protocol):
         """``ace2k_feed.Ace2kFeed``, the feed that the feed-forward doses."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def unit(self) -> UnitProto: ...
         @property
@@ -436,6 +439,19 @@ class FeedForward:
         for lane in range(LANES):
             if self.extruder_of(lane):
                 self._hook_lane(lane)
+
+    def link_lost(self) -> None:
+        """Take the next counters as a new baseline. The tick drops the rates and accounts."""
+        self.epochs = [None] * LANES
+
+    def link_back(self) -> None:
+        """Hook the lanes as at the start, and tick again.
+
+        The tick ended if the unit failed an earlier connect, or if it was one without the
+        feed-forward."""
+        self._on_ready()
+        if self.timer is not None:
+            self.reactor.update_timer(self.timer, self.reactor.monotonic())
 
     def _hook_lane(self, lane: int) -> None:
         """Hook the extruder of the lane, once per extruder.
@@ -769,12 +785,12 @@ class FeedForward:
         that the head has already pulled, and the unit still pays it. With ``clear``, the unit
         drops that debt too. Use it for a lane that no longer feeds its extruder alone."""
         # Used only on an image with the feed-forward, whose connect step built both.
-        assert self.feed.speed_max is not None and self.feed.ff_base_cmd is not None
+        assert self.feed.speed_max is not None
         top = int(round(self.feed.speed_max * 1000.0))
         low = -top if self.feed.has_ff_reverse else 0  # the unsigned command is never below 0
         um = max(low, min(int(round(rate * 1000.0)), top))
         self._mark(lane)  # the rate that this replaces was in force until now
-        self.feed.ff_base_cmd.send([lane, um, 1 if clear else 0])
+        self.feed.link.tell(self.feed.ff_base_cmd, [lane, um, 1 if clear else 0])
         self.rates[lane] = um / 1000.0
         self.sent_seq[lane] = self.feed.motion[lane].seq
 

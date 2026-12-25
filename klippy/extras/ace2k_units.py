@@ -56,6 +56,7 @@ if TYPE_CHECKING:
         Printer,
         Reactor,
     )
+    from .ace2k_link import Link
 
     T = TypeVar("T")
     Key = tuple[int, int]  # a lane across the units: (index of the unit in Units.units, lane)
@@ -128,6 +129,8 @@ if TYPE_CHECKING:
         def section(self) -> str: ...
         @property
         def name(self) -> str | None: ...
+        @property
+        def link(self) -> Link: ...
         @property
         def feed(self) -> FeedProto: ...
 
@@ -460,7 +463,9 @@ class Units:
     ) -> None:
         # Every unit runs even if another unit raised an error, such as a link that is down while
         # ACEK_STOP sends. The errors are reported only after each unit has had its turn.
+        # A unit that is offline is an error only when every unit is: nobody asked for it by name.
         errors: list[str] = []
+        offline: list[str] = []
         internal: list[Exception] = []
         for unit in self.units:
             func = handlers.get(unit)
@@ -470,13 +475,18 @@ class Units:
                 self._run(unit, func, gcmd)
             except gcmd.error as e:
                 # Every line names its unit, also the lines without "ace2k:" (a parse error).
-                errors.append(labelled(e, self.label(unit)))
+                kind = errors if unit.link.online else offline
+                kind.append(labelled(e, self.label(unit)))
             except Exception as e:
                 if self.several():
                     logging.exception("%s: %s failed", self.label(unit), name)
                 else:
                     logging.exception("ace2k: %s on %s failed", name, unit.section)
                 internal.append(e)
+        if len(offline) == len(handlers):
+            errors = offline
+        elif offline:
+            gcmd.respond_info("\n".join(offline))
         if not errors and not internal:
             return
         # Klipper marks only the first line of an error with "!! ". So the error of each unit

@@ -85,7 +85,6 @@ try:
         optional_command,
         probe_format,
         refuse_format,
-        subscribe_response,
     )
 except ImportError:  # the host tests import by bare name, with klippy/extras on the path
     from ace2k_feed_motion import (  # type: ignore[import-not-found, no-redef]
@@ -153,7 +152,6 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         optional_command,
         probe_format,
         refuse_format,
-        subscribe_response,
     )
 
 try:
@@ -787,7 +785,7 @@ class FeedConnect(FeedBase):
         verdict, detail = probe_format(self.mcu, msgformat)
         if verdict != "ok":
             raise refuse_format(self.printer, self.section, msgformat, (verdict, detail), START_FMT)
-        subscribe_response(self.mcu, handler, msgformat)
+        self.link.subscribe(handler, msgformat)
 
     def _scale_cmd_text(self, lane: int, scale: float) -> str:
         return f"{SCALE_FMT.split()[0]} lane={lane} um_per_count_x10={scale_x10(scale)}"

@@ -203,6 +203,7 @@ try:
         STOP_KINDS,
         STOP_WHEN_FMT,
         STOP_WHEN_RESP,
+        STOPPED_LINK,
         UNLOAD_SET_FMT,
         WAIT_FMT,
         Move,
@@ -311,6 +312,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         STOP_KINDS,
         STOP_WHEN_FMT,
         STOP_WHEN_RESP,
+        STOPPED_LINK,
         UNLOAD_SET_FMT,
         WAIT_FMT,
         Move,
@@ -386,6 +388,18 @@ FF_HOST_ARGS = (
     ("DEADBAND", "deadband_mm_s", ace2k_ff.DEADBAND, False),
     ("RETRACT_MIN_MM", "retract_min_mm", ace2k_ff.RETRACT_MIN_MM, False),
 )
+# The fields of a lane that only a report can fill. A drop of the link empties them (link_lost).
+REPORTED = (
+    "mode",
+    "error",
+    "speed",
+    "duty",
+    "bursts",
+    "ff_doses",
+    "ff_back_doses",
+    "ff_taut_fixes",
+    "ff_full_fixes",
+)
 GCODES = (
     "ACEK_FEED",
     "ACEK_ROLLBACK",
@@ -426,6 +440,7 @@ class Ace2kFeed(FeedConnect, FeedMotion):
         # counters, and to keep the reported encoder continuous across a live scale change.
         self.unit = unit
         self.mcu = unit.mcu  # the MCU of the unit, resolved once from the mcu key of its section
+        self.link = unit.link
         self.section = config.get_name()
         self.feed_speed_mm_s = config.getfloat("feed_speed", 30.0, above=0.0)
         # Left out, unload_speed is UNLOAD_SPEED_DEFAULT, or the unit's top speed when lower: the
@@ -494,7 +509,7 @@ class Ace2kFeed(FeedConnect, FeedMotion):
         # insertion (see ace2k_follow.py).
         self.follow_auto = ace2k_follow.FollowDefault(self.printer, self, config)
         self.follow_default = self.follow_auto.enabled
-        self.mcu.register_config_callback(self._build_config)
+        self.link.configure(self._build_config)
         for name in GCODES:
             unit.register_command(
                 name, getattr(self, "cmd_" + name), getattr(self, "cmd_" + name + "_help")
@@ -557,6 +572,8 @@ class Ace2kFeed(FeedConnect, FeedMotion):
             ev = lane["last_event"]
             if ev is None:
                 last = "none"
+            elif ev["motor_mm"] is None:
+                last = f"{ev['kind']} ({ev['mode']}, distance not known)"
             elif ev.get("tag_search"):
                 # A read with motion went out and came back: its filament figure is about 0.
                 last = f"tag search (about {half_mm(ev['motor_mm'])} mm out and back)"
@@ -648,7 +665,7 @@ class Ace2kFeed(FeedConnect, FeedMotion):
                 f"ace2k: a grip of {grip_mm:g} mm is outside the unit's"
                 f" {self.grip_min_mm:g}..{self.grip_max_mm:g} mm (0 clears)"
             )
-        grip_cmd.send([lane_index, grip_um])
+        self.link.order(grip_cmd, [lane_index, grip_um])
 
     def set_lane_park(self, lane_index: int) -> None:
         """Host interface: make the next automatic load of lane ``lane_index`` stop at the park.
@@ -663,7 +680,8 @@ class Ace2kFeed(FeedConnect, FeedMotion):
 
         Raises ValueError, before anything is sent, for another lane. Raises RuntimeError when the
         firmware has no feed or no park (has_park)."""
-        self._slot_cmd(lane_index, self.has_park, NO_PARK, self.park_cmd).send([lane_index])
+        cmd = self._slot_cmd(lane_index, self.has_park, NO_PARK, self.park_cmd)
+        self.link.order(cmd, [lane_index])
 
     def set_lane_wait(self, lane_index: int) -> None:
         """Host interface: make an insert edge on lane ``lane_index`` start no automatic load.
@@ -677,7 +695,8 @@ class Ace2kFeed(FeedConnect, FeedMotion):
 
         Raises ValueError, before anything is sent, for another lane. Raises RuntimeError when the
         firmware has no feed or no wait (has_wait)."""
-        self._slot_cmd(lane_index, self.has_wait, NO_WAIT, self.wait_cmd).send([lane_index])
+        cmd = self._slot_cmd(lane_index, self.has_wait, NO_WAIT, self.wait_cmd)
+        self.link.order(cmd, [lane_index])
 
     def _slot_cmd(self, lane_index: int, has: bool, missing: str, cmd: Command | None) -> Command:
         """Return ``cmd``, a command that writes the grip slot of a lane, after the checks of
@@ -685,8 +704,7 @@ class Ace2kFeed(FeedConnect, FeedMotion):
 
         Raises RuntimeError when the firmware has no feed, or lacks the command (``has`` is
         False; the text says ``missing``). Raises ValueError for another lane."""
-        if not self.present:
-            raise RuntimeError(f"ace2k: {NO_FEED}")
+        self._need_feed()
         if not has:
             raise RuntimeError(f"ace2k: {missing}")
         check_lane(lane_index, NO_LANE)
@@ -698,11 +716,11 @@ class Ace2kFeed(FeedConnect, FeedMotion):
     def set_counts_period(self, seconds: float) -> None:
         """Set the period of the feed-forward counters from now on, in seconds.
 
-        The automatic calibration uses 10 Hz. Afterwards the period of the state report is used."""
+        The automatic calibration uses 10 Hz. Afterwards the period of the state report is used.
+        It is kept also when the unit is offline: its return asks for the report at this period."""
         if self.has_ff:
-            ticks = self.mcu.seconds_to_clock(seconds)
-            assert self.ff_query_cmd is not None  # the connect built it, because has_ff is set
-            self.ff_query_cmd.send([ticks])
+            # The connect built the command, because has_ff is set.
+            self.link.tell(self.ff_query_cmd, [self.mcu.seconds_to_clock(seconds)])
             self.ff_period_s = seconds
 
     def resend_reports(self) -> None:
@@ -712,11 +730,59 @@ class Ace2kFeed(FeedConnect, FeedMotion):
         nothing."""
         if not self.present:
             return
-        assert self.state_query_cmd is not None  # the connect built it, because present is set
-        self.state_query_cmd.send([self.mcu.seconds_to_clock(self.report_period_ms / 1000.0)])
+        # The connect built both commands, because present and has_ff are set.
+        clock = self.mcu.seconds_to_clock
+        self.link.tell(self.state_query_cmd, [clock(self.report_period_ms / 1000.0)])
         if self.has_ff:
-            assert self.ff_query_cmd is not None  # the connect built it, because has_ff is set
-            self.ff_query_cmd.send([self.mcu.seconds_to_clock(self.ff_period_s)])
+            self.link.tell(self.ff_query_cmd, [clock(self.ff_period_s)])
+
+    # --- the link drops and returns (ace2k_reconnect.py) -------------------------------------
+
+    def link_lost(self) -> None:
+        """End everything that was under way, as the link has dropped.
+
+        Each open motion gets a final event as if the unit had sent it (see LaneMotion.cut_off). It
+        goes the way of every final event: a waiting G-code, a Move and the listeners all see it.
+
+        The seq of a lane goes on across the drop. From 1 again, the end of a new move could be
+        taken for a repeat of an old one."""
+        self.follow_auto.link_lost()  # first, so that no end below arms a follow again
+        self.ff.link_lost()
+        for i, m in enumerate(self.motion):
+            lane = self.lanes[i]
+            if self.open_seq(i) is not None:
+                event = m.cut_off(lane["mode"])
+                lane["last_event"] = event
+                try:
+                    self._dispatch(i, event, STOPPED_LINK)
+                except Exception:  # a listener of another module; the other lanes still end
+                    logging.exception("%s a listener of a lost move failed", self.unit.head())
+            if not m.inflight:  # else _send_start does it, once it has the older move back
+                m.end_lost()
+            m.started |= self.state_reported
+            m.tag_search = False
+            lane.update(dict.fromkeys(REPORTED))
+            lane["tail"] = False
+        self.state_reported = False
+        waiting, self.first_report = self.first_report, self.reactor.completion()
+        waiting.complete(False)  # a start that waits for the report ends
+
+    def link_back(self) -> None:
+        """Send the values that the host holds again, and take the feed-forward up again.
+
+        A value that was set just before the drop was noticed may never have arrived, and a unit
+        that kept its power gets no init commands at its return."""
+        if not self.present:
+            return
+        self._send_load_set()
+        SNAG.send(self.mcu, self.link, self.snag)
+        if self.has_follow:
+            FOLLOW.send(self.mcu, self.link, self.follow)
+        if self.has_ff:
+            FF.send(self.mcu, self.link, self.ff_values)
+        for lane, scale in self.scales.items():
+            self.link.order(self.scale_cmd, [lane, scale_x10(scale)])
+        self.ff.link_back()
 
     def apply_scale(self, index: int, scale: float) -> None:
         """Use the encoder scale of a lane at once, and stage it for SAVE_CONFIG.
@@ -731,12 +797,11 @@ class Ace2kFeed(FeedConnect, FeedMotion):
                 f" {self.scale_low:.4f}..{self.scale_high:.4f}"
             )
         old = self.lanes[index]["encoder_scale"]
-        cmd = self.scale_cmd
-        assert cmd is not None  # only the calibration applies a scale, on a feed that it found
         # Set the reference before the send. The unit cannot use the new scale before it has the
         # command, so the last frame that was read until now used the old scale.
         self.unit.keep_encoder_continuous(index, old, scale)
-        cmd.send([index, scale_x10(scale)])
+        # Only the calibration applies a scale, on a feed that it found, so the command is there.
+        self.link.order(self.scale_cmd, [index, scale_x10(scale)])
         self.scales[index] = scale
         self.lanes[index]["encoder_scale"] = scale
         self.lanes[index]["scale_source"] = "calibrated"
@@ -928,11 +993,15 @@ class Ace2kFeed(FeedConnect, FeedMotion):
         if auto is not None:
             self.auto_load = bool(auto)
             configfile.set(self.section, "auto_load", "True" if auto else "False")
-        assert self.load_set_cmd is not None  # the connect built it, as _require checked
-        self.load_set_cmd.send(
-            [to_um(self.load_park_mm), to_um(self.load_speed_mm_s), 1 if self.auto_load else 0]
-        )
+        self._send_load_set()
         gcmd.respond_info(self._load_line() + "; staged for SAVE_CONFIG")
+
+    def _send_load_set(self) -> None:
+        # The connect built the command with the feed, which every caller has checked.
+        self.link.order(
+            self.load_set_cmd,
+            [to_um(self.load_park_mm), to_um(self.load_speed_mm_s), 1 if self.auto_load else 0],
+        )
 
     def _load_line(self) -> str:
         return (
@@ -970,7 +1039,7 @@ class Ace2kFeed(FeedConnect, FeedMotion):
             gcmd.respond_info(warning)
         self.snag = values
         self._stage(asked)
-        SNAG.send(self.mcu, values)
+        SNAG.send(self.mcu, self.link, values)
         gcmd.respond_info(SNAG.line(values) + "; staged for SAVE_CONFIG")
 
     cmd_ACEK_FOLLOW_SET_help = (
@@ -990,7 +1059,7 @@ class Ace2kFeed(FeedConnect, FeedMotion):
             return
         self.follow = values
         self._stage(asked)
-        FOLLOW.send(self.mcu, values)
+        FOLLOW.send(self.mcu, self.link, values)
         gcmd.respond_info(FOLLOW.line(values) + "; staged for SAVE_CONFIG")
 
     cmd_ACEK_FF_SET_help = (
@@ -1018,7 +1087,7 @@ class Ace2kFeed(FeedConnect, FeedMotion):
         if asked:
             self.ff_values = values
             self._stage(asked)
-            FF.send(self.mcu, values)
+            FF.send(self.mcu, self.link, values)
         gcmd.respond_info(self._ff_line() + "; staged for SAVE_CONFIG")
         if gcmd.get("PULSE", None) is not None:
             gcmd.respond_info(f"{self.unit.head()} {ace2k_ff.FF_PULSE_RETIRED}")

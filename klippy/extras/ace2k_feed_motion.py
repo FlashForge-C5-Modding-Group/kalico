@@ -26,7 +26,7 @@ import math
 import struct
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Callable, Protocol, TypeVar
 
 try:
     from .ace2k_feed_proto import (
@@ -40,6 +40,7 @@ try:
         STALE_SENSORS_TEXT,
         STOP_KINDS,
         Move,
+        lost_event,
         to_mm,
         to_um,
     )
@@ -50,6 +51,7 @@ try:
         NO_LANE,
         FeedRefused,
         NoAnswerError,
+        UnitOffline,
         ask,
         check_lane,
         whole,
@@ -66,6 +68,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         STALE_SENSORS_TEXT,
         STOP_KINDS,
         Move,
+        lost_event,
         to_mm,
         to_um,
     )
@@ -76,6 +79,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         NO_LANE,
         FeedRefused,
         NoAnswerError,
+        UnitOffline,
         ask,
         check_lane,
         whole,
@@ -88,7 +92,6 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
 
 if TYPE_CHECKING:
     from .ace2k_klipper_types import (
-        Command,
         Completion,
         FeedEvent,
         GCodeCommand,
@@ -119,6 +122,7 @@ if TYPE_CHECKING:
             self, lane: int, what: str, seq: int, mode: str | None = None, rearm: bool = True
         ) -> None: ...
         def give_back(self, lane: int) -> None: ...
+        def link_lost(self) -> None: ...
         def end_pause(self, lane: int) -> None: ...
 
 
@@ -134,6 +138,15 @@ CMD_MODES = {
     "unload": 4,
     "load": 5,
     "assist_both": 6,
+}
+STARTED_MODES = {  # the mode that a start is reported as
+    "feed": "feeding",
+    "rollback": "rolling_back",
+    "unload": "unloading",
+    "load": "loading",
+    "assist": "assisting",
+    "assist_back": "assisting_back",
+    "assist_both": "following",
 }
 # A stop armed on the plunger (start_move's stop_when): none, by default.
 NO_STOP_KINDS: frozenset[str] = frozenset()
@@ -314,6 +327,17 @@ class LaneMotion:
         self.seq = self.seq % SEQ_MAX + 1
         return self.seq
 
+    def keep_length(self, seq: int, length_mm: float) -> None:
+        """Keep the length of the start ``seq``, for its final event.
+
+        Call this before the send, because the final event of a short move can arrive during the
+        round trip. The oldest entries go once more than COMMANDED_KEEP wait, so a lost event never
+        grows the map. The serial thread removes entries too, so the keys are copied first and the
+        entries are removed with a default."""
+        self.commanded_mm[seq] = length_mm
+        for old in list(self.commanded_mm)[:-COMMANDED_KEEP]:
+            self.commanded_mm.pop(old, None)
+
     def open_seq(self, mode: object) -> int | None:
         """Return the seq of the current motion of the lane, or None when nothing runs.
 
@@ -335,6 +359,23 @@ class LaneMotion:
         if seq is None and self.inflight:
             seq = self.seq  # the start in flight, which carries this seq
         return seq
+
+    def cut_off(self, mode: str | None) -> Event:
+        """Return the final event of the open motion of the lane, as a drop of the link cut it off.
+
+        ``mode`` is the mode in the last report. It names a motion that this host did not start,
+        which has no seq of a start: 0."""
+        if self.accepted_ended or self.accepted_seq is None or self.accepted_mode is None:
+            return lost_event(mode, 0)
+        return lost_event(STARTED_MODES[self.accepted_mode], self.accepted_seq)
+
+    def end_lost(self) -> None:
+        """Complete whatever still waits on the lane, as no end comes over a lost link."""
+        if self.tracked is not None:
+            self.complete(lost_event(None, self.tracked[0]))
+        waiters, self.final_waiters = self.final_waiters, []
+        for waiter in waiters:
+            waiter.complete(lost_event(None, 0))
 
     def give_back(
         self, seq: int, completion: Completion | None, previous: tuple[int, Completion] | None
@@ -407,7 +448,7 @@ class FeedMotion(FeedBase):
             if tick:
                 self.follow_auto.tick(eventtime)
 
-        self.reactor.register_async_callback(on_report)
+        self.link.later(on_report)
 
     def _on_report(self, seqs: Sequence[int], modes: Sequence[object]) -> None:
         """Update the motion records from a state report, on the reactor.
@@ -483,7 +524,7 @@ class FeedMotion(FeedBase):
         try:
             missed = None  # why the answer is not the start's final event
             try:
-                params = ask(self.printer, self.mcu, self.last_query, [index], "last final event")
+                params = ask(self.link, self.last_query, [index], "last final event")
             except NoAnswerError as e:
                 missed = str(e)
             else:
@@ -555,12 +596,18 @@ class FeedMotion(FeedBase):
     def _seed(self, seqs: Sequence[int]) -> None:
         """Set the seq of every lane not started on in this session to the seq of the unit.
 
-        This runs on the reactor thread. The first report also releases a start that waits."""
+        This runs on the reactor thread. The first report also releases a start that waits.
+        After a drop, a start of the host that still runs is stopped first: the unit did not
+        notice the drop, and the host has told that move as over. A load is left alone: it can be
+        the unit's own, and it ends by itself."""
         for i in range(LANES):
             if not self.motion[i].started:
                 self.motion[i].seq = seqs[i]
         if not self.state_reported:
             self.state_reported = True
+            for i in range(LANES) if self.link.session else ():
+                if self.open_seq(i) and self.lanes[i]["mode"] != "loading":
+                    self.link.tell(self.stop_cmd, [i])
             self.first_report.complete(True)
 
     @staticmethod
@@ -611,7 +658,7 @@ class FeedMotion(FeedBase):
         def dispatch(_eventtime: float) -> None:
             self._dispatch(index, event, kind)
 
-        self.reactor.register_async_callback(dispatch)
+        self.link.later(dispatch)
 
     def _dispatch(self, index: int, event: Event, kind: int) -> None:
         # This runs on the reactor thread, like the G-codes. The completion is taken and completed
@@ -729,6 +776,14 @@ class FeedMotion(FeedBase):
             held_ms=held_ms,
         )
 
+    def _need_feed(self) -> None:
+        """Raise UnitOffline if the unit is not connected, or RuntimeError if it has no feed.
+
+        The link comes first: a unit that was never there has not said what it can do."""
+        self.link.check()
+        if not self.present:
+            raise RuntimeError(f"ace2k: {NO_FEED}")
+
     def start_follow_as(self, owner: str, lane_index: int, speed_mm_s: float) -> Move:
         """Arm the follow of the lane as start_move(lane_index, "assist_both", 0.0, speed_mm_s)
         does, for ace2k's own callers. ``owner`` names them in ACEK_STATUS (follow_starter): a
@@ -749,8 +804,7 @@ class FeedMotion(FeedBase):
     ) -> Move:
         """start_move, with ``owner`` carried by the start itself. A start of another lane
         during this start's round trip keeps its own owner."""
-        if not self.present:
-            raise RuntimeError(f"ace2k: {NO_FEED}")
+        self._need_feed()
         if mode not in CMD_MODES:
             raise ValueError(f"ace2k: no lane {lane_index} / mode {mode!r}")
         # This message is formatted here and not in check_lane, because it names the mode as well
@@ -829,8 +883,7 @@ class FeedMotion(FeedBase):
         speed there, the host raises the same FeedRefused itself and sends nothing. Raises
         NoAnswerError (a RuntimeError) if the unit does not answer, and RuntimeError on an image
         without the feed."""
-        if not self.present:
-            raise RuntimeError(f"ace2k: {NO_FEED}")
+        self._need_feed()
         if not whole(lane_index):
             raise ValueError(f"ace2k: no lane {lane_index!r}")
         check_lane(lane_index, "ace2k: no lane %r")
@@ -845,9 +898,7 @@ class FeedMotion(FeedBase):
         # nothing for a later move, and the answer says so.
         what = f"lane {lane_index + 1} speed"
         assert self.speed_query is not None  # the connect built it, because the feed is present
-        params = ask(
-            self.printer, self.mcu, self.speed_query, [lane_index, to_um(speed_mm_s)], what
-        )
+        params = ask(self.link, self.speed_query, [lane_index, to_um(speed_mm_s)], what)
         if params["lane"] != lane_index:
             # This is a stale answer. It is not an answer for this lane.
             raise NoAnswerError(
@@ -863,8 +914,7 @@ class FeedMotion(FeedBase):
         It never clears an error. ``by`` is written to the next stopped event of the lane as
         stop_by: "host" for a host module, "command" for a G-code. Raises ValueError for another
         lane, and RuntimeError when the firmware has no feed."""
-        if not self.present:
-            raise RuntimeError(f"ace2k: {NO_FEED}")
+        self._need_feed()
         if lane_index != LANE_ALL:
             check_lane(lane_index, NO_LANE)
         for i in range(LANES) if lane_index == LANE_ALL else [lane_index]:
@@ -877,18 +927,15 @@ class FeedMotion(FeedBase):
                 continue  # a stop by the operator stays the stop of the operator
             m.stop_by = (seq, by)
         self.follow_auto.note_stop(lane_index)  # any stop ends the episode of the default follow
-        # A feed that is not connected has no command, so the send fails here.
-        cast("Command", self.stop_cmd).send([lane_index])
+        self.link.order(self.stop_cmd, [lane_index])
 
     def clear(self, lane_index: int) -> None:
         """Host interface: take lane ``lane_index`` out of its error state.
 
         Raises ValueError for another lane, and RuntimeError when the firmware has no feed."""
-        if not self.present:
-            raise RuntimeError(f"ace2k: {NO_FEED}")
+        self._need_feed()
         check_lane(lane_index, NO_LANE)
-        # A feed that is not connected has no command, so the send fails here.
-        cast("Command", self.clear_cmd).send([lane_index])
+        self.link.order(self.clear_cmd, [lane_index])
 
     def open_seq(self, index: int) -> int | None:
         """Return the seq of the current motion of the lane, or None when nothing runs.
@@ -978,8 +1025,7 @@ class FeedMotion(FeedBase):
 
         Raises ValueError for a lane outside 0..3, a negative or non-finite length, or a speed that
         is not above 0 or not finite. Raises RuntimeError if the firmware has no feed."""
-        if not self.present:
-            raise RuntimeError(f"ace2k: {NO_FEED}")
+        self._need_feed()
         check_lane(lane_index, NO_LANE)
         finite = math.isfinite(length_mm) and math.isfinite(speed_mm_s)
         if not finite or length_mm < 0 or speed_mm_s <= 0:
@@ -1062,15 +1108,19 @@ class FeedMotion(FeedBase):
         """Wait for the first state report of the session, if it has not arrived.
 
         The wait is STATE_WAIT_PERIODS periods plus WAIT_MARGIN_S. Raise RuntimeError if no
-        report arrives in that time."""
+        report arrives in that time, or UnitOffline if the link drops meanwhile."""
         if self.state_reported:
             return
+        self.link.check()
         timeout = STATE_WAIT_PERIODS / self.report_hz + WAIT_MARGIN_S
-        if self.first_report.wait(self.reactor.monotonic() + timeout, None) is None:
+        reported = self.first_report.wait(self.reactor.monotonic() + timeout, None)
+        if reported is None:
             raise RuntimeError(
                 f"ace2k: no feed state report within {timeout:g} s (the unit reports at"
                 f" feed_report_hz = {self.report_hz:.3g} Hz; check the link)"
             )
+        if not reported:
+            raise UnitOffline()
 
     def _send_start(
         self,
@@ -1099,10 +1149,13 @@ class FeedMotion(FeedBase):
             raise FeedRefused(index, mode, "busy")
         self.follow_auto.note_start(index)  # any start except the default follow ends its episode
         self.motion[index].inflight = True
+        session = self.link.session
         try:
             return self._send_start_now(index, start, completion, before_send)
         finally:
             self.motion[index].inflight = False
+            if session != self.link.session:
+                self.motion[index].end_lost()  # the drop left the lane to this start (link_lost)
 
     def _send_start_now(
         self, index: int, start: Start, completion: Completion | None, before_send: Before | None
@@ -1112,7 +1165,7 @@ class FeedMotion(FeedBase):
         length_um, speed_um = to_um(start.length_mm), to_um(start.speed_mm_s)
         self._wait_first_report()
         m = self.motion[index]
-        armed = bool(start.stop_when) or m.stop_unknown
+        armed = bool(start.stop_when) or (m.stop_unknown and self.has_stop_when)
         if armed:
             # Right before the start, and before anything is registered, so a refusal leaves
             # nothing behind. Only the host's next start on the lane takes it. A lane whose last
@@ -1131,21 +1184,19 @@ class FeedMotion(FeedBase):
             previous = m.tracked
             if completion is not None:
                 m.tracked = (seq, completion)
-            # Store the length before the send, because the final event of a short move can
-            # arrive during the round trip. The oldest entries go once more than COMMANDED_KEEP
-            # wait, so a lost event never grows the map. The serial thread removes entries too,
-            # so the keys are copied first and the entries are removed with a default.
-            lengths = m.commanded_mm
-            lengths[seq] = start.length_mm
-            for old in list(lengths)[:-COMMANDED_KEEP]:
-                lengths.pop(old, None)
+            m.keep_length(seq, start.length_mm)
             data = [index, CMD_MODES[start.mode], length_um, speed_um, seq, int(start.free_tip)]
-            params = ask(self.printer, self.mcu, self.start_query, data, what)
+            params = ask(self.link, self.start_query, data, what)
             if params["lane"] != index:
                 # This is a late answer to an earlier start. It is not an answer to this start.
                 raise NoAnswerError(
                     f"ace2k: {what}: the unit answered for lane {params['lane'] + 1}"
                 )
+        except UnitOffline:
+            # The unit has stopped by itself. A stop that was armed may still be in it.
+            m.give_back(seq, completion, previous)
+            m.stop_unknown |= armed
+            raise
         except NoAnswerError as e:
             # The unit may have started the move. Stop it, as for a waited move that times out,
             # so it does not run untracked. The length stays, in case an event arrives. The lane's
@@ -1163,7 +1214,7 @@ class FeedMotion(FeedBase):
             raise
         if not params["accepted"]:
             m.give_back(seq, completion, previous)
-            lengths.pop(seq, None)  # it entered no mode; the entries of earlier starts stay
+            m.commanded_mm.pop(seq, None)  # it entered no mode; the entries of earlier starts stay
             reason = REFUSAL_NAMES.get(params["reason"], f"reason {params['reason']}")
             raise FeedRefused(index, start.mode, reason)
         m.accepted_seq = seq
@@ -1222,7 +1273,7 @@ class FeedMotion(FeedBase):
 
         Raises NoAnswerError when the unit does not answer, or answers for another lane."""
         assert self.stop_when_query is not None  # the connect built it, as has_stop_when is True
-        params = ask(self.printer, self.mcu, self.stop_when_query, [index, *flags], what)
+        params = ask(self.link, self.stop_when_query, [index, *flags], what)
         if params["lane"] != index:
             raise NoAnswerError(f"ace2k: {what}: the unit answered for lane {params['lane'] + 1}")
         return params
@@ -1352,6 +1403,11 @@ class FeedMotion(FeedBase):
             raise gcmd.error(
                 f"ace2k: lane {index + 1} {mode}: no completion event within {timeout:.0f} s;"
                 " a stop was sent"
+            )
+        if event.get("link_lost"):
+            raise gcmd.error(
+                f"ace2k: lane {index + 1} {mode} failed: the ACE disconnected; how far it moved is"
+                " not known"
             )
         summary = f"motor {event['motor_mm']} mm, filament {event['filament_mm']} mm"
         if event["kind"] in FAILED_KIND_NAMES:

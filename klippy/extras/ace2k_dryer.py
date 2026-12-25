@@ -81,7 +81,6 @@ try:
         ask,
         probe_format,
         refuse_format,
-        subscribe_response,
         whole,
     )
 except ImportError:  # the host tests import by bare name, with klippy/extras on the path
@@ -91,16 +90,18 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         ask,
         probe_format,
         refuse_format,
-        subscribe_response,
         whole,
     )
 
 if TYPE_CHECKING:
     from .ace2k_klipper_types import MCU, Command, Config, GCodeCommand, Params, QueryCommand
+    from .ace2k_link import Link
 
     class UnitProto(Protocol):
         """``ace2k.Ace2k``, the unit that the dryer belongs to."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def mcu(self) -> MCU: ...
         @property
@@ -410,6 +411,7 @@ class Ace2kDryer:
         self.reactor = self.printer.get_reactor()
         self.unit = unit
         self.mcu = unit.mcu  # the MCU of the unit, resolved once from the mcu key of its section
+        self.link = unit.link
         self.section = config.get_name()
         self.heater_watts = config.getfloat("heater_watts", HEATER_WATTS, above=0.0)
         self.airflow_present = self.dryer_present = False
@@ -418,23 +420,7 @@ class Ace2kDryer:
         self.total_query: QueryCommand | None = None  # None on an image without the command
         # Whether the last report was of a running cycle; None until the first since a connect.
         self.cycling: bool | None = None
-        self.fields = Fields(
-            state=None,
-            target=None,
-            drive=None,
-            duty=None,
-            remaining=None,
-            duration=None,
-            fans=None,
-            flaps=None,
-            fault=None,
-            notices=[],
-            owner=None,
-            fans_commanded=None,
-            events_lost=0,
-            gain=None,
-            gain_source=None,
-        )
+        self.fields = self._no_fields()
         self.log_counters: Counters | None = None
         self.log_unstored = False
         # format -> its query, built at connect when the image has the dryer
@@ -463,12 +449,33 @@ class Ace2kDryer:
         # Only one request can be in flight at a time. Start, stop and clear share
         # ace2k_dryer_response, and fan and flap share ace2k_airflow_response. ace2k_link.ask
         # holds the one query mutex of the unit.
-        self.mcu.register_config_callback(self._build_config)
+        self.link.configure(self._build_config)
         self.printer.register_event_handler("klippy:ready", self._on_ready)
         for name in GCODES:
             unit.register_command(
                 name, getattr(self, "cmd_" + name), getattr(self, "cmd_" + name + "_help")
             )
+
+    @staticmethod
+    def _no_fields() -> Fields:
+        """Return the status of a dryer that has not reported."""
+        return Fields(
+            state=None,
+            target=None,
+            drive=None,
+            duty=None,
+            remaining=None,
+            duration=None,
+            fans=None,
+            flaps=None,
+            fault=None,
+            notices=[],
+            owner=None,
+            fans_commanded=None,
+            events_lost=0,
+            gain=None,
+            gain_source=None,
+        )
 
     # --- configuration -------------------------------------------------------------------
 
@@ -502,7 +509,20 @@ class Ace2kDryer:
         An image without them sends nothing."""
         ticks = self.mcu.seconds_to_clock(REPORT_S)
         for cmd in self.report_cmds:
-            cmd.send([ticks])
+            self.link.tell(cmd, [ticks])
+
+    def link_lost(self) -> None:
+        """Forget what the reports said, as the link has dropped.
+
+        The number of the next event stays: after a pulled cable the unit goes on from there, and
+        after a power cycle _forget_events runs."""
+        self.lost_seen = False  # its count is not news at the return
+        self.fields.update(self._no_fields())
+
+    def link_back(self) -> None:
+        """Read the log, the rate and the total again, as at the start."""
+        if self.dryer_present:
+            self._seed_log(0.0)
 
     def _forget_events(self) -> None:
         """Forget the event base at every connect.
@@ -538,7 +558,7 @@ class Ace2kDryer:
             fmt: self.mcu.lookup_query_command(fmt, AIRFLOW_RESP) for fmt in (FAN_FMT, FLAP_FMT)
         }
         self._report(AIRFLOW_QUERY)
-        subscribe_response(self.mcu, self._handle_airflow, AIRFLOW_STATE)
+        self.link.subscribe(self._handle_airflow, AIRFLOW_STATE)
         self._build_dryer()
 
     def _build_dryer(self) -> None:
@@ -594,8 +614,8 @@ class Ace2kDryer:
         self.query_cmd = self.mcu.lookup_command(DRYER_QUERY)
         # Always sent. The unit holds its events until this query, including the cutout of a boot.
         self._report(DRYER_QUERY)
-        subscribe_response(self.mcu, self._handle_state, DRYER_STATE)
-        subscribe_response(self.mcu, self._handle_event, DRYER_EVENT)
+        self.link.subscribe(self._handle_state, DRYER_STATE)
+        self.link.subscribe(self._handle_event, DRYER_EVENT)
 
     def _on_ready(self) -> None:
         """Schedule the read of the log.
@@ -611,7 +631,7 @@ class Ace2kDryer:
         They show what the unit did while no host was there."""
         assert self.log_query is not None  # scheduled only after the connect built it
         try:
-            params = ask(self.printer, self.mcu, self.log_query, [0], "dryer log")
+            params = ask(self.link, self.log_query, [0], "dryer log")
         except NoAnswerError as e:
             logging.warning("%s dryer log query failed: %s", self.unit.head(), e)
         else:
@@ -645,7 +665,7 @@ class Ace2kDryer:
         if self.gain_query is None:
             return True
         try:
-            params = ask(self.printer, self.mcu, self.gain_query, [], "dryer rate")
+            params = ask(self.link, self.gain_query, [], "dryer rate")
         except NoAnswerError as e:
             logging.warning("%s dryer rate query failed: %s", self.unit.head(), e)
             return False
@@ -668,7 +688,7 @@ class Ace2kDryer:
         if self.total_query is None:
             return
         try:
-            params = ask(self.printer, self.mcu, self.total_query, [], "dryer total")
+            params = ask(self.link, self.total_query, [], "dryer total")
         except NoAnswerError as e:
             logging.warning("%s dryer total query failed: %s", self.unit.head(), e)
             self.fields["duration"] = None
@@ -732,7 +752,7 @@ class Ace2kDryer:
         if self.cycling and not cycling:
             self.fields["duration"] = None
         elif self.cycling is False and cycling:
-            self.reactor.register_async_callback(self._refresh_total)
+            self.link.later(self._refresh_total)
         self.cycling = cycling
 
     def _handle_state(self, params: Params) -> None:
@@ -808,15 +828,13 @@ class Ace2kDryer:
         )
 
     def _ack(self, seq: int) -> None:
-        self.reactor.register_async_callback(lambda _eventtime: self._send_ack(seq))
+        self.link.later(lambda _eventtime: self._send_ack(seq))
 
     def _send_ack(self, seq: int) -> None:
-        assert self.ack_cmd is not None  # built by the connect that subscribed to the events
-        self.ack_cmd.send([seq])
+        self.link.tell(self.ack_cmd, [seq])  # built by the connect that subscribed to the events
 
     def _send_query(self, ticks: int) -> None:
-        assert self.query_cmd is not None  # built by the connect that subscribed to the events
-        self.query_cmd.send([ticks])
+        self.link.tell(self.query_cmd, [ticks])  # built like ack_cmd
 
     def _ask_resend(self) -> None:
         """Ask the unit to resend after a gap within a connection.
@@ -827,7 +845,7 @@ class Ace2kDryer:
             return
         self.gap_asked = self.next_seq
         ticks = self.mcu.seconds_to_clock(REPORT_S)
-        self.reactor.register_async_callback(lambda _eventtime: self._send_query(ticks))
+        self.link.later(lambda _eventtime: self._send_query(ticks))
 
     def _handle_event(self, params: Params) -> None:
         if self.next_seq is None:
@@ -1000,7 +1018,7 @@ class Ace2kDryer:
         self, gcmd: GCodeCommand, query: QueryCommand, name: str, data: Sequence[int] = ()
     ) -> Params:
         try:
-            params: Params = ask(self.printer, self.mcu, query, data, name)
+            params: Params = ask(self.link, query, data, name)
         except NoAnswerError as e:
             raise gcmd.error(str(e)) from None
         return params
@@ -1020,7 +1038,7 @@ class Ace2kDryer:
         """Send one dryer request and wait for the answer.
 
         A refusal raises DryerRefused. No answer raises NoAnswerError."""
-        params = ask(self.printer, self.mcu, self.requests[fmt], data, fmt.split(maxsplit=1)[0])
+        params = ask(self.link, self.requests[fmt], data, fmt.split(maxsplit=1)[0])
         if not params["accepted"]:
             raise DryerRefused(what, params["reason"])
         if fmt == START_FMT:
@@ -1030,6 +1048,7 @@ class Ace2kDryer:
     # --- the host interface ---------------------------------------------------
 
     def _require_host(self) -> None:
+        self.link.check()
         absent = self.absent(True)
         if absent:
             raise RuntimeError(absent)

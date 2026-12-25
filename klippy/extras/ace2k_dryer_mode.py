@@ -63,11 +63,11 @@ try:
     from .ace2k_link import (
         SLOW_REPORT_S,
         NoAnswerError,
+        UnitOffline,
         ask,
         probe_format,
         probe_optional,
         refuse_format,
-        subscribe_response,
     )
 except ImportError:  # the host tests import by bare name, with klippy/extras on the path
     from ace2k_dryer import (  # type: ignore[import-not-found, no-redef]
@@ -82,11 +82,11 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
     from ace2k_link import (  # type: ignore[import-not-found, no-redef]
         SLOW_REPORT_S,
         NoAnswerError,
+        UnitOffline,
         ask,
         probe_format,
         probe_optional,
         refuse_format,
-        subscribe_response,
     )
 
 if TYPE_CHECKING:
@@ -100,6 +100,7 @@ if TYPE_CHECKING:
         Params,
         QueryCommand,
     )
+    from .ace2k_link import Link
 
     class RfidProto(Protocol):
         """``ace2k_rfid.Ace2kRfid``, as the profile reads a lane's tag."""
@@ -110,6 +111,8 @@ if TYPE_CHECKING:
     class UnitProto(Protocol):
         """``ace2k.Ace2k``, the unit that the dryer belongs to."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def mcu(self) -> MCU: ...
         @property
@@ -230,6 +233,7 @@ class Ace2kDryerMode:
         self.unit = unit
         self.dryer = dryer
         self.mcu = unit.mcu
+        self.link = unit.link
         self.section = config.get_name()
         self.allowed = bool(config.getboolean("unattended_drying", False))
         self.limit = config.getint("dry_humidity_limit", LIMIT_DEFAULT, minval=5, maxval=95)
@@ -254,7 +258,7 @@ class Ace2kDryerMode:
         self.failing: set[str] = set()
         self.print_watch = PrintWatch(self)
         self.printer.register_event_handler("ace2k:dryer", self._on_dryer_event)
-        self.mcu.register_config_callback(self._build_config)
+        self.link.configure(self._build_config)
         unit.register_command("ACEK_DRY_MODE", self.cmd_ACEK_DRY_MODE, self.cmd_ACEK_DRY_MODE_help)
 
     # --- configuration -------------------------------------------------------------------
@@ -299,18 +303,22 @@ class Ace2kDryerMode:
         ticks = self.mcu.seconds_to_clock(REPORT_S)
         self.mcu.add_config_cmd(AUTO_QUERY.replace("%u", str(ticks)), is_init=True)
         self.report_cmd = self.mcu.lookup_command(AUTO_QUERY)
-        subscribe_response(self.mcu, self._handle_state, AUTO_STATE)
+        self.link.subscribe(self._handle_state, AUTO_STATE)
 
     # --- the report (the serial thread) --------------------------------------------------
 
     def resend_reports(self) -> None:
         """Ask again for the modes' report, at its period. An image without the modes: nothing."""
         if self.report_cmd is not None:
-            self.report_cmd.send([self.mcu.seconds_to_clock(REPORT_S)])
+            self.link.tell(self.report_cmd, [self.mcu.seconds_to_clock(REPORT_S)])
+
+    def link_lost(self) -> None:
+        """Forget the last report, as the link has dropped. The next one brings the unit in line."""
+        self.state = None
 
     def _handle_state(self, params: Params) -> None:
         self.state = params
-        self.reactor.register_async_callback(self._on_report)
+        self.link.later(self._on_report)
 
     def _on_report(self, eventtime: float) -> None:
         """On the reactor: bring the unit in line with the config, at most every PROFILE_POLL_S.
@@ -321,7 +329,8 @@ class Ace2kDryerMode:
             return
         self.next_refresh = eventtime + PROFILE_POLL_S
         state = self.state
-        assert state is not None  # scheduled by a report
+        if state is None:
+            return  # the link dropped while the print mode waited for an answer
         self._attempt("limits", self._sync_limits)
         if not self.timing_sent:
             self.timing_sent = self._attempt(
@@ -348,6 +357,8 @@ class Ace2kDryerMode:
         error, and without it the failure is a log line."""
         try:
             request()
+        except UnitOffline:
+            return False  # the drop has said its own line
         except RuntimeError as e:  # NoAnswerError or ModeRefused
             if what not in self.failing:
                 self.failing.add(what)
@@ -437,7 +448,7 @@ class Ace2kDryerMode:
     def _ask(self, fmt: str, data: Sequence[int]) -> Params:
         """Send one request and return its answer. An answer for another request is none."""
         name = fmt.split(maxsplit=1)[0]
-        params: Params = ask(self.printer, self.mcu, self.requests[fmt], data, name)
+        params: Params = ask(self.link, self.requests[fmt], data, name)
         if params["op"] != OPS[fmt]:
             raise NoAnswerError(f"ace2k: {name}: answer for another request (op {params['op']})")
         return params
@@ -451,6 +462,7 @@ class Ace2kDryerMode:
             raise ModeRefused(what, params["reason"])
 
     def _require(self) -> None:
+        self.link.check()
         absent = self.dryer.absent(True)
         if absent:
             raise RuntimeError(absent)

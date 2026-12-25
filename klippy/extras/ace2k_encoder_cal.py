@@ -49,15 +49,21 @@ once and staged for SAVE_CONFIG. A refusal says "nothing changed".
 from __future__ import annotations
 
 import collections
+import contextlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, Union
 
 try:
-    from .ace2k_link import LANE_REPORT_S, FeedRefused
+    from .ace2k_link import LANE_REPORT_S, OFFLINE, FeedRefused, UnitOffline
 except ImportError:  # the host tests put klippy/extras on the path and import by bare name
-    from ace2k_link import LANE_REPORT_S, FeedRefused  # type: ignore[import-not-found, no-redef]
+    from ace2k_link import (  # type: ignore[import-not-found, no-redef]
+        LANE_REPORT_S,
+        OFFLINE,
+        FeedRefused,
+        UnitOffline,
+    )
 
 if TYPE_CHECKING:
     from .ace2k_feed_proto import Move
@@ -71,6 +77,7 @@ if TYPE_CHECKING:
         PrintStats,
         ToolHead,
     )
+    from .ace2k_link import Link
 
     class FeedForwardProto(Protocol):
         """The feed-forward (``ace2k_ff.FeedForward``), as the run holds the dosing of a lane."""
@@ -88,6 +95,8 @@ if TYPE_CHECKING:
     class FeedProto(Protocol):
         """The feed (``ace2k_feed.Ace2kFeed``) that the calibration runs on."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def lanes(self) -> list[LaneStatus]: ...
         @property
@@ -432,7 +441,8 @@ class EncoderCalibration:
             if held:
                 self.feed.ff.hold(index, False)
             if armed and not self.printer.is_shutdown():
-                self.feed.stop(index)
+                with contextlib.suppress(UnitOffline):  # the unit has stopped by itself then
+                    self.feed.stop(index)
         if reason is not None:
             raise gcmd.error(f"ace2k: lane {n}: aborted — {reason}; nothing changed")
         v = judge(marks, scale, self.feed.scale_low, self.feed.scale_high, tracker.dropped)
@@ -520,6 +530,8 @@ class EncoderCalibration:
         while self.feed.lanes[index]["mode"] != "following":
             if self.printer.is_shutdown():
                 return
+            if not self.feed.link.online:
+                raise gcmd.error(f"ace2k: lane {index + 1}: aborted — {OFFLINE}; nothing changed")
             now = self.reactor.monotonic()
             if now >= deadline:
                 raise gcmd.error(f"ace2k: lane {index + 1} did not enter the follow")
@@ -625,6 +637,8 @@ class EncoderCalibration:
         """
         if self.printer.is_shutdown():
             return SHUTDOWN
+        if not self.feed.link.online:
+            return OFFLINE
         # The switch is sampled at 10 Hz, but the full count of the lane is exact. A full that the
         # follow takes up within one tick shows only in the count.
         if self.feed.unit.pulled_any or sink.full_seen:

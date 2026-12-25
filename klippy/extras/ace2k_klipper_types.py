@@ -118,6 +118,17 @@ class MCU(Protocol):
     def estimated_print_time(self, eventtime: float) -> float: ...
 
 
+class OptionalMCU(MCU, Protocol):
+    """Kalico's ``mcu.MCU`` with what it adds for ``is_non_critical``."""
+
+    is_non_critical: bool
+    non_critical_disconnected: bool
+
+    def get_non_critical_disconnect_event_name(self) -> str: ...
+    def get_non_critical_reconnect_event_name(self) -> str: ...
+    def handle_non_critical_disconnect(self) -> None: ...
+
+
 class GCodeCommand(Protocol):
     """Klipper's ``gcode.GCodeCommand``, limited to the methods these modules use."""
 

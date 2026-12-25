@@ -14,6 +14,8 @@ When the unit marks a reading as invalid, the sensor reports 0.0 °C and ``inval
 An invalid reading is an NTC outside its window or a chamber sensor that stopped answering.
 Klipper uses 0.0 °C for a failed reading, and the sensor never repeats the last good value.
 If ``min_temp`` is above zero, an invalid reading shuts the printer down, as configured.
+A unit on an MCU that Klipper can run without (Kalico's ``is_non_critical``) can be unplugged. Its
+sensors then report the same 0.0 °C and ``invalid: True``, and never shut the printer down.
 
 A ``[temperature_sensor]`` reports only the temperature. So each sensor object is also
 published as ``ace2k_env <section name>`` with the temperature, the humidity and ``invalid``.
@@ -118,7 +120,9 @@ class Ace2kTemperature:
             self.temp = 0.0
             if self.sensor == "chamber":
                 self.humidity = None
-        if self.temp < self.min_temp or self.temp > self.max_temp:
+        # None is no reading at all: the unit is unplugged, and that is not a failed sensor.
+        out = self.temp < self.min_temp or self.temp > self.max_temp
+        if out and env[self.sensor] is not None:
             self.printer.invoke_shutdown(
                 f"{self.name} temperature {self.temp:.1f} outside range of"
                 f" {self.min_temp:.1f}:{self.max_temp:.1f}"

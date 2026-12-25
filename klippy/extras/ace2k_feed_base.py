@@ -16,12 +16,15 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 if TYPE_CHECKING:
     from .ace2k_klipper_types import MCU, Command, GCodeCommand, LaneStatus, Printer, QueryCommand
+    from .ace2k_link import Link
     from .ace2k_units import UnitProto as CoordinatedUnit
     from .ace2k_units import Units
 
     class UnitProto(CoordinatedUnit, Protocol):
         """The unit (``ace2k.Ace2k``) that the feed belongs to, as the feed sees it."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def mcu(self) -> MCU: ...
         @property
@@ -53,6 +56,7 @@ class FeedBase:
     # Set by the feed's constructor: the link, the lane status, the speeds and the load settings.
     printer: Printer
     mcu: MCU
+    link: Link  # whether the unit is connected; every command goes through it
     unit: UnitProto
     lanes: list[LaneStatus]  # the status of each lane
     feed_speed_mm_s: float

@@ -113,6 +113,10 @@ class KeptReads:
         """The read kept for the lane from before this start, if nothing changed it since."""
         return self.reads.get(lane) if lane in self.from_before else None
 
+    def take_all_as_before(self) -> None:
+        """Take every read as one from before a start: the unit may have lost its own state."""
+        self.from_before = set(self.reads)
+
     def set(self, lane: int, record: Record | None, save: bool = True) -> None:
         """Keep record as the lane's last read (None drops it), and save unless told not to."""
         self.from_before.discard(lane)

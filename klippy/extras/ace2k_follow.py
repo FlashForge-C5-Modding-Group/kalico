@@ -124,6 +124,7 @@ if TYPE_CHECKING:
     from .ace2k_feed_motion import Event, LaneMotion
     from .ace2k_feed_proto import Move
     from .ace2k_klipper_types import Config, LaneStatus, Printer
+    from .ace2k_link import Link
     from .ace2k_units import UnitProto as CoordinatedUnit
     from .ace2k_units import Units
 
@@ -145,6 +146,8 @@ if TYPE_CHECKING:
     class FeedProto(Protocol):
         """The feed (``ace2k_feed.Ace2kFeed``) whose lanes the follow arms."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def unit(self) -> UnitProto: ...
         @property
@@ -296,7 +299,7 @@ class FollowDefault:
         if not on_insert and follow.rise_report is not None:
             follow.want = False  # an insertion episode is open, and now it belongs to the module
             follow.rise_report = None
-        if given_back and not self.feed.follow_running(lane_index):
+        if given_back and self.feed.link.online and not self.feed.follow_running(lane_index):
             # The module may have left an insertion unseen meanwhile. The lane is armed at the
             # next report if its filament is in and it is idle (see _check), as at the start.
             follow.want = True
@@ -394,13 +397,29 @@ class FollowDefault:
         """Note that the paused move did not start.
 
         The follow comes back at the next report that shows the lane idle, with filament and no
-        error.
+        error. After a lost link it does not (see link_lost).
         """
         follow = self.lanes[lane]
         self.end_pause(lane)
-        follow.want = True
+        follow.want = self.feed.link.online
         follow.again = True
         follow.rise_report = None
+
+    def link_lost(self) -> None:
+        """Close every episode and pause, as the link has dropped. What the modules set stays.
+
+        No follow comes back by itself after the return. A lane whose filament goes in after that
+        opens a new episode as ever. One that went in meanwhile does not: nobody saw it."""
+        self.lanes = [
+            LaneFollow(
+                want=False,
+                on_insert=f.on_insert,
+                speed=f.speed,
+                held=f.held,
+                held_why=f.held_why,
+            )
+            for f in self.lanes
+        ]
 
     def on_final(self, lane: int, event: Event) -> None:
         """Handle a final event of the lane. This runs on the reactor.

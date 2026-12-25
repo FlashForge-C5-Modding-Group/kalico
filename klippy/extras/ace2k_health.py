@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         QueryCommand,
         Reactor,
     )
+    from .ace2k_link import Link
 
     class _Head(Protocol):
         """``Ace2k.head``: the start of each line of the unit, up to the colon.
@@ -173,6 +174,7 @@ class UnitHealth:
     head: _Head
     own: Callable[[str], str]
     say: Callable[[str], None]  # a console line outside a command
+    link: Link
 
     def _init_health(self) -> None:
         """Set the state of the self-test before any answer. The commands come at connect."""
@@ -202,12 +204,13 @@ class UnitHealth:
         self.base_rejected_query: QueryCommand | None = None
 
     def _init_health_timers(self) -> None:
-        """Create the timer for the re-read after RUN=1, and the mutex for the queries.
+        """Create the timers of the poll and of the re-read after RUN=1, and the query mutex.
 
         The one timer is armed again on every run. A timer registered for each run would stay in
         the list of the reactor forever once it was done.
         The mutex allows one health query in flight at a time (see ``_query_health``).
         """
+        self.health_timer = self.reactor.register_timer(self._poll_health)
         self.health_rerun_timer = self.reactor.register_timer(self._requery_health)
         self.health_mutex: Mutex = self.reactor.mutex()
 
@@ -243,16 +246,21 @@ class UnitHealth:
 
     def _send_health_clear(self) -> None:
         """Clear the latched faults, and the longest silence with them."""
-        assert self.health_clear_cmd is not None  # built at connect, like the run
-        self.health_clear_cmd.send()
+        self.link.tell(self.health_clear_cmd)  # built at connect, like the run
         if self.link_gap_clear_cmd is not None:
-            self.link_gap_clear_cmd.send()
+            self.link.tell(self.link_gap_clear_cmd)
 
     def _on_ready(self) -> None:
-        """Start the self-test poll once everything is up. Do nothing without the subsystem."""
+        self._start_health_poll()
+
+    def _start_health_poll(self) -> None:
+        """Start the self-test poll, once everything is up and at each return of the link.
+
+        Do nothing without the subsystem."""
+        self.health_poll_failures = 0
         if "health" in self.present:
-            self.reactor.register_timer(
-                self._poll_health, self.reactor.monotonic() + HEALTH_FIRST_POLL_S
+            self.reactor.update_timer(
+                self.health_timer, self.reactor.monotonic() + HEALTH_FIRST_POLL_S
             )
 
     def _poll_health(self, eventtime: float) -> float:
@@ -361,7 +369,7 @@ class UnitHealth:
         assert self.health_query is not None
         with self.health_mutex:
             try:
-                params: Params = ask(self.printer, self.mcu, self.health_query, (), "health")
+                params: Params = ask(self.link, self.health_query, (), "health")
             except NoAnswerError:
                 self._health_unknown()
                 raise
@@ -389,7 +397,7 @@ class UnitHealth:
         if query is None:
             return None
         try:
-            return ask(self.printer, self.mcu, query, (), what)
+            return ask(self.link, query, (), what)
         except NoAnswerError as e:
             logging.warning("%s %s", self.head(), e)
             return None
@@ -413,8 +421,6 @@ class UnitHealth:
     def cmd_ACEK_HEALTH(self, gcmd: GCodeCommand) -> None:
         if "health" not in self.present:
             raise gcmd.error("ace2k: firmware built without CONFIG_ACE2K_HEALTH")
-        # With "health" present, the connect built the commands (_build_health).
-        assert self.health_clear_cmd is not None and self.health_run_cmd is not None
         clear = bool(gcmd.get_int("CLEAR", 0))
         run = bool(gcmd.get_int("RUN", 0))
         # With RUN=1, the clear waits for the re-read of the new pass (_requery_health).
@@ -451,7 +457,6 @@ class UnitHealth:
 
         ``clear`` is CLEAR=1: the counters are cleared once the new pass is read. Raises the
         G-code error when the unit does not answer the read of the current pass."""
-        assert self.health_run_cmd is not None  # the caller checked "health" is present
         # The re-read knows the new pass by a post_ms that has changed. So the pass read so far
         # is the one to compare with. If none was read yet (before the first poll, or after
         # the poll gave up), read the current pass first. Without it, the re-read would take
@@ -465,7 +470,7 @@ class UnitHealth:
         self.health_rerun_left = HEALTH_RERUN_RETRIES
         # A run that arrives while a clear waits keeps it: the clear was asked for.
         self.health_rerun_clear = self.health_rerun_clear or clear
-        self.health_run_cmd.send()
+        self.link.order(self.health_run_cmd)  # built, because "health" is present
         # Re-read when the pass is done: after the 2 s window, then the probe steps.
         self.reactor.update_timer(
             self.health_rerun_timer, self.reactor.monotonic() + HEALTH_RERUN_POLL_S

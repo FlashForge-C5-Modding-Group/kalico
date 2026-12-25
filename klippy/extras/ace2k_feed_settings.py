@@ -49,6 +49,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
 
 if TYPE_CHECKING:
     from .ace2k_klipper_types import MCU, Config, GCodeCommand
+    from .ace2k_link import Link
 
 # The firmware defaults (see docs/protocol.md). A firmware image that takes its keys as init
 # commands gets all three at every connect. Any other image gets one only when its key is set.
@@ -301,8 +302,9 @@ class SettingGroup:
         pairs = " ".join(f"{p}={v}" for p, v in zip(self._params(), self.args(values)))
         return f"{self.fmt.split()[0]} {pairs}"
 
-    def send(self, mcu: MCU, values: Mapping[str, float]) -> None:
-        mcu.lookup_command(self.fmt).send(self.args(values))
+    def send(self, mcu: MCU, link: Link, values: Mapping[str, float]) -> None:
+        """Send the values. Raise UnitOffline if the unit is not connected."""
+        link.order(mcu.lookup_command(self.fmt), self.args(values))
 
     def _labelled(self) -> list[tuple[str, str, str]]:
         """Return (label, unit, key) for each value.

@@ -96,15 +96,16 @@ try:
         LANE_REPORT_S,
         LANES,
         MAINS_REPORT_S,
+        OFFLINE,
         SENSORS_REPORT_FAST_S,
         SENSORS_REPORT_S,
+        Link,
         NoAnswerError,
         ask,
         constant_or_none,
         optional_command,
         probe_format,
         probe_optional,
-        query_mutex,
         refuse_format,
         subscribe_response,
         whole,
@@ -133,15 +134,16 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         LANE_REPORT_S,
         LANES,
         MAINS_REPORT_S,
+        OFFLINE,
         SENSORS_REPORT_FAST_S,
         SENSORS_REPORT_S,
+        Link,
         NoAnswerError,
         ask,
         constant_or_none,
         optional_command,
         probe_format,
         probe_optional,
-        query_mutex,
         refuse_format,
         subscribe_response,
         whole,
@@ -150,6 +152,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
 try:
     from . import ace2k_dryer, ace2k_dryer_mode, ace2k_feed, ace2k_rfid, ace2k_units
     from .ace2k_health import UnitHealth
+    from .ace2k_reconnect import Reconnect
 except ImportError:  # the host tests import by bare name, with klippy/extras on the path
     import ace2k_dryer  # type: ignore[import-not-found, no-redef]
     import ace2k_dryer_mode  # type: ignore[import-not-found, no-redef]
@@ -157,6 +160,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
     import ace2k_rfid  # type: ignore[import-not-found, no-redef]
     import ace2k_units  # type: ignore[import-not-found, no-redef]
     from ace2k_health import UnitHealth  # type: ignore[no-redef]
+    from ace2k_reconnect import Reconnect  # type: ignore[import-not-found, no-redef]
 
 if TYPE_CHECKING:
     from .ace2k_klipper_types import Command, Config, GCodeCommand, LaneStatus, Params, QueryCommand
@@ -301,6 +305,8 @@ class Ace2k(UnitHealth):
             raise config.error(f"{self.section}: mcu: is required in a named section")
         # Klipper registers the primary MCU as "mcu" and the others as "mcu <name>".
         self.mcu = self.printer.lookup_object("mcu" if mcu_name == "mcu" else "mcu " + mcu_name)
+        # Whether the unit is connected. Every module sends its commands through this.
+        self.link = Link(self.printer, self.mcu)
         self.units = ace2k_units.attach(config)
         self.units.add(self)
         # uid is the identifier of the unit itself (ACEK_STATUS shows it), checked at every
@@ -317,7 +323,10 @@ class Ace2k(UnitHealth):
         # recovery when its time window ends. The MCU objects register their own mcu_identify
         # handlers first and load the dictionary, so the queries below work when this one runs.
         self.printer.register_event_handler("klippy:mcu_identify", self._on_mcu_identify)
-        self.register_command("ACEK_STATUS", self.cmd_ACEK_STATUS, self.cmd_ACEK_STATUS_help)
+        # Not gated as the others (register_command): it says itself that the unit is offline.
+        self.units.register_command(
+            self, "ACEK_STATUS", self.cmd_ACEK_STATUS, self.cmd_ACEK_STATUS_help
+        )
         self.register_command(
             "ACEK_RESTORE_STOCK", self.cmd_ACEK_RESTORE_STOCK, self.cmd_ACEK_RESTORE_STOCK_help
         )
@@ -325,7 +334,6 @@ class Ace2k(UnitHealth):
         self._init_reports()
         # The state of the self-test (see ace2k_health.py). There is no verdict before an answer.
         self._init_health()
-        self.thresholds_requeried = False
         self.uid: str | None = None
         self._keys_as_init: bool | None = None  # the cached result of keys_as_init()
         # The length of an identifier answer, if it was not UID_BYTES.
@@ -336,7 +344,6 @@ class Ace2k(UnitHealth):
         self.reset_confirmed = False  # True if the firmware answers a counters reset (RESET_RESP)
         # The commands that are sent after the connect. _build_config builds each one once, for a
         # subsystem that the firmware has. They are None until then.
-        self.thresholds_cmd: Command | None = None
         self.motor_cmd = None
         self.motor_watchers = 0
         self.reset_query: QueryCommand | None = None
@@ -358,7 +365,11 @@ class Ace2k(UnitHealth):
         self.rfid = ace2k_rfid.Ace2kRfid(config, self)
         self.printer.add_object("ace2k_rfid" + suffix, self.rfid)
         self._add_dryer(config, suffix)
-        self.mcu.register_config_callback(self._build_config)
+        # None on an MCU that Klipper cannot run without: its link never changes.
+        self.reconnect = (
+            Reconnect(self, config.getsection(f"mcu {mcu_name}")) if self.link.optional else None
+        )
+        self.link.configure(self._build_config)
         # The MCU objects are created before the other sections. So the connect handler of the MCU
         # (its config and init commands) runs before this one.
         self.printer.register_event_handler("klippy:connect", self._on_connect)
@@ -388,6 +399,9 @@ class Ace2k(UnitHealth):
     def _init_reports(self) -> None:
         """Set the report fields (lanes, mains, environment, listeners) before any report."""
         self.polarity_cmd: Command | None = None  # None: an image without the polarity message
+        self.thresholds_cmd: Command | None = None  # None: an image without the sensors
+        self.thresholds_requeried = False
+        self.thresholds_timer = self.printer.get_reactor().register_timer(self._requery_thresholds)
         self.invert_query: QueryCommand | None = None  # None: an image without the bench test
         # The period of each periodic report of this module now, by subsystem (see
         # resend_reports): the one _build_config chose, or the one set_counters_period set. Each
@@ -421,15 +435,7 @@ class Ace2k(UnitHealth):
         self.mains_present: bool | None = None
         self.mains_note: str | None = None
         self.mains_rejects: int | None = None
-        self.env: EnvState = dict(
-            ptc_left=None,
-            ptc_right=None,
-            chamber=None,
-            humidity=None,
-            vdda=None,
-            valid=[],
-            valid_mask=0,
-        )
+        self.env = self._no_env()
         self.env_listeners: list[EnvListener] = []
         # Each callback is called as cb(receive_time, encoder_um) for every lane-counters frame.
         self.counter_listeners: list[CountersListener] = []
@@ -445,11 +451,24 @@ class Ace2k(UnitHealth):
         # the scale changes, resets, motor watch changes and status reads on the reactor.
         self.encoder_lock = threading.Lock()
 
+    @staticmethod
+    def _no_env() -> EnvState:
+        """Return the environment of a unit that has not reported."""
+        return dict(
+            ptc_left=None,
+            ptc_right=None,
+            chamber=None,
+            humidity=None,
+            vdda=None,
+            valid=[],
+            valid_mask=0,
+        )
+
     def register_command(
         self, name: str, func: Callable[[GCodeCommand], None], desc: str | None = None
     ) -> None:
         """Register a G-code of this unit with the coordinator (UNIT=)."""
-        self.units.register_command(self, name, func, desc)
+        self.units.register_command(self, name, self.link.gate(func), desc)
 
     def say(self, line: str) -> None:
         """Print a console line outside a command. With several units, the line names this unit."""
@@ -470,7 +489,18 @@ class Ace2k(UnitHealth):
         return self.units.lane_text(self, lane)
 
     def _on_mcu_identify(self) -> None:
-        """Prove the link. The firmware stores the proof when it answers the first query."""
+        if self.reconnect is None:
+            self.prove_link()
+        else:
+            self.reconnect.prove_at_start()
+
+    def prove_link(self) -> None:
+        """Prove the link. The firmware stores the proof when it answers the first query.
+
+        Nothing that an earlier unit answered is kept: another one may answer at a return."""
+        self.version = self.link_proven = self.uid = None
+        self.uid_unread = self.uid_answer_bytes = None
+        session = self.link.session
         version_cmd = self.mcu.lookup_query_command(
             "ace2k_version", "ace2k_version_response version=%s"
         )
@@ -482,14 +512,14 @@ class Ace2k(UnitHealth):
         self.linkproof_retry_past_window = bool(
             constant_or_none(self.mcu, RETRY_PAST_WINDOW_CONSTANT)
         )
-        version: str = version_cmd.send()["version"].decode()
+        version: str = self.link.prove(version_cmd, session)["version"].decode()
         self.version = version
-        state = state_cmd.send()
+        state = self.link.prove(state_cmd, session)
         if not state["proven"]:
             # The unit answered but did not store the proof: its flash write failed, or the
             # heater held the flash. Send one more query, and then take the state as it is.
-            version_cmd.send()
-            state = state_cmd.send()
+            self.link.prove(version_cmd, session)
+            state = self.link.prove(state_cmd, session)
         self.link_proven = bool(state["proven"])
         if not self.link_proven:
             logging.warning(
@@ -505,7 +535,7 @@ class Ace2k(UnitHealth):
         if self.mcu.try_lookup_command("ace2k_uid_query") is not None:
             uid_cmd = self.mcu.lookup_query_command("ace2k_uid_query", "ace2k_uid_response uid=%*s")
             try:
-                self._take_uid(bytes(uid_cmd.send()["uid"]))
+                self._take_uid(bytes(self.link.prove(uid_cmd, session)["uid"]))
             except self.printer.command_error as err:
                 # No answer: the link may be lost, or an older image may still be stopped from an
                 # earlier shutdown (it keeps that across a host restart; a newer image answers).
@@ -530,6 +560,7 @@ class Ace2k(UnitHealth):
         self.printer.register_event_handler("klippy:disconnect", self._stop_linkproof_watch)
 
     def _start_linkproof_watch(self) -> None:
+        self.linkproof_watch_failures = 0
         if self.link_proven is False:
             self.reactor.update_timer(
                 self.linkproof_timer, self.reactor.monotonic() + LINKPROOF_WATCH_S
@@ -553,7 +584,7 @@ class Ace2k(UnitHealth):
         """
         assert self.linkproof_query is not None  # the watch starts only after identify
         try:
-            state = ask(self.printer, self.mcu, self.linkproof_query, (), "link proof state")
+            state = ask(self.link, self.linkproof_query, (), "link proof state")
         except NoAnswerError as e:
             self.linkproof_watch_failures += 1
             if self.linkproof_watch_failures >= LINKPROOF_WATCH_FAILURES_MAX:
@@ -609,7 +640,7 @@ class Ace2k(UnitHealth):
             UID_BYTES,
         )
 
-    def _uid_problem(self) -> str | None:
+    def uid_problem(self) -> str | None:
         """Return a description of the problem, or None if ``uid:`` is not set or matches the unit.
 
         The problem is that another unit answered (named when ``uid:`` of another section is its
@@ -654,8 +685,10 @@ class Ace2k(UnitHealth):
     def _check_uids(self) -> None:
         """Check the uid key of every unit, after all units are identified and proven.
 
-        The connect of the first unit raises one config error that lists every problem."""
-        problems = [p for p in (u._uid_problem() for u in self._peers()) if p is not None]
+        The connect of the first unit raises one config error that lists every problem. A unit
+        that is not connected is checked when it appears (see ace2k_reconnect.py)."""
+        there = [u for u in self._peers() if u.link.online]
+        problems = [p for p in (u.uid_problem() for u in there) if p is not None]
         if problems:
             raise self.printer.config_error("\n".join(problems))
 
@@ -706,9 +739,10 @@ class Ace2k(UnitHealth):
         Only subsystems that the firmware has are used."""
         self.present = set()
         self.reset_confirmed = False
-        # The MCU (re)starts with its motor report off, so no watch is on.
+        # The MCU (re)starts with its motor report off, so no watch is on, and its counts at 0.
         self.motor_watchers = 0
         self._forget_motor()
+        self._drop_scale_changes(LANE_ALL)
         self.reports = {}
         for name, flag, query, default_s in SUBSYSTEMS:
             report_s = default_s
@@ -773,7 +807,7 @@ class Ace2k(UnitHealth):
             else:
                 self.reset_cmd = self.mcu.try_lookup_command(RESET_CMD)  # None: no reset at all
             if probe_optional(self.printer, self.mcu, self.section, POLARITY_REPORT):
-                subscribe_response(self.mcu, self._handle_lane_polarity, POLARITY_REPORT)
+                self.link.subscribe(self._handle_lane_polarity, POLARITY_REPORT)
             self.polarity_cmd = optional_command(
                 self.printer, self.mcu, self.section, POLARITY_QUERY
             )
@@ -783,7 +817,7 @@ class Ace2k(UnitHealth):
             self._build_health()
         # An image without the frame subscribes nothing; one with another format is refused.
         if probe_optional(self.printer, self.mcu, self.section, REPORTS_OFF_FMT):
-            subscribe_response(self.mcu, self._handle_reports_off, REPORTS_OFF_FMT)
+            self.link.subscribe(self._handle_reports_off, REPORTS_OFF_FMT)
 
     def _reset_confirmation(self) -> bool:
         """Return True if the firmware answers a counters reset (RESET_RESP, see probe_format).
@@ -820,7 +854,7 @@ class Ace2k(UnitHealth):
                 detail,
             )
             return
-        subscribe_response(self.mcu, handler, msgformat)
+        self.link.subscribe(handler, msgformat)
 
     def _on_connect(self) -> None:
         """Check the uid of every unit (see _check_uids), then ask for the bands in use.
@@ -830,13 +864,18 @@ class Ace2k(UnitHealth):
         frame, and a lost frame raises no timeout. So a timer asks once more, and then warns.
         """
         self._check_uids()
+        self._ask_bands()
+
+    def _ask_bands(self) -> None:
+        """Ask for the encoder polarity and the bands, at the connect and at each return."""
         if self.polarity_cmd is not None:
-            self.polarity_cmd.send()  # the answer is the report frame of _handle_lane_polarity
+            # The answer is the report frame of _handle_lane_polarity.
+            self.link.tell(self.polarity_cmd)
         if "sensors" in self.present:
-            assert self.thresholds_cmd is not None  # _build_commands built it with the sensors
-            self.thresholds_cmd.send()
-            self.reactor.register_timer(
-                self._requery_thresholds, self.reactor.monotonic() + THRESHOLDS_REQUERY_S
+            self.thresholds_requeried = False
+            self.link.tell(self.thresholds_cmd)  # _build_commands built it with the sensors
+            self.reactor.update_timer(
+                self.thresholds_timer, self.reactor.monotonic() + THRESHOLDS_REQUERY_S
             )
 
     def _thresholds_missing(self) -> bool:
@@ -844,12 +883,11 @@ class Ace2k(UnitHealth):
 
     def _requery_thresholds(self, eventtime: float) -> float:
         """Ask for the bands once more, then warn once. There are no further retries."""
-        if not self._thresholds_missing():
+        if not self._thresholds_missing() or not self.link.online:
             return self.reactor.NEVER
         if not self.thresholds_requeried:
             self.thresholds_requeried = True
-            assert self.thresholds_cmd is not None  # _on_connect sets the timer only with sensors
-            self.thresholds_cmd.send()
+            self.link.tell(self.thresholds_cmd)  # built: only a unit with sensors sets the timer
             return eventtime + THRESHOLDS_REQUERY_S
         logging.warning(
             "%s the insert thresholds did not arrive after a re-query; the band fields of "
@@ -921,7 +959,7 @@ class Ace2k(UnitHealth):
         )
         self.env = env
         sent_time = params["#sent_time"]
-        self.reactor.register_async_callback(lambda _eventtime: self._notify_env(env, sent_time))
+        self.link.later(lambda _eventtime: self._notify_env(env, sent_time))
 
     def _notify_env(self, env: EnvState, sent_time: float) -> None:
         print_time = self.mcu.estimated_print_time(sent_time)
@@ -992,12 +1030,13 @@ class Ace2k(UnitHealth):
         A firmware built without the lane counters does nothing."""
         if "lane" in self.present:
             command, _old = self.reports["lane"]  # set together with the lane counters
-            command.send([self.mcu.seconds_to_clock(seconds)])
+            # Kept also when the unit is offline: its return asks for the report at this period.
+            self.link.tell(command, [self.mcu.seconds_to_clock(seconds)])
             self.reports["lane"] = (command, seconds)
 
     def _handle_reports_off(self, params: Params) -> None:  # noqa: ARG002
         """The unit was without its host (the serial thread): hand the work to the reactor."""
-        self.reactor.register_async_callback(lambda _eventtime: self._reports_off())
+        self.link.later(lambda _eventtime: self._reports_off())
 
     def _reports_off(self) -> None:
         """Ask again for every periodic report, each at its period now.
@@ -1006,6 +1045,10 @@ class Ace2k(UnitHealth):
         logging.warning(
             "%s the unit was without its host; its reports are asked again", self.head()
         )
+        self._ask_reports()
+
+    def _ask_reports(self) -> None:
+        """Ask for every periodic report of every module, each at its period now."""
         self.resend_reports()
         for module in (self.feed, self.rfid, self.dryer, self.dryer_mode):
             module.resend_reports()
@@ -1015,9 +1058,34 @@ class Ace2k(UnitHealth):
 
         The motor report only while a module watches it."""
         for command, seconds in self.reports.values():
-            command.send([self.mcu.seconds_to_clock(seconds)])
+            self.link.tell(command, [self.mcu.seconds_to_clock(seconds)])
         if self.motor_cmd is not None and self.motor_watchers > 0:
-            self.motor_cmd.send([self.mcu.seconds_to_clock(MOTOR_REPORT_S)])
+            self.link.tell(self.motor_cmd, [self.mcu.seconds_to_clock(MOTOR_REPORT_S)])
+
+    def link_lost(self) -> None:
+        """Forget what the unit said, as its link has dropped.
+
+        A lane keeps its calibration, and the encoder its offset: after a pulled cable the unit
+        goes on with its own count. A unit that lost its config starts at 0 (_build_config)."""
+        self._keys_as_init = None  # the unit that returns may have another image
+        self.motor_watchers = 0
+        self._forget_motor()
+        with self.encoder_lock:
+            self.scale_pending = [None] * LANES
+            for lane in self.lanes:
+                lane.update(dict.fromkeys(lane))
+        self.pulled_any = self.cutout = self.aux_mv = self.age_ms = None
+        self.mains_hz = self.mains_present = self.mains_note = self.mains_rejects = None
+        self.env = self._no_env()
+        self._notify_env(self.env, self.reactor.monotonic())  # a sensor shows an invalid reading
+        self._health_unknown()
+
+    def link_back(self) -> None:
+        """Ask for every report and state again, as the unit is back."""
+        self._ask_reports()
+        self._ask_bands()
+        self._start_health_poll()
+        self._start_linkproof_watch()
 
     @property
     def has_motor_travel(self) -> bool:
@@ -1041,7 +1109,7 @@ class Ace2k(UnitHealth):
                 # Counted before the send, so its first report is taken; undone if it raises.
                 self.motor_watchers = 1
                 try:
-                    self.motor_cmd.send([self.mcu.seconds_to_clock(MOTOR_REPORT_S)])
+                    self.link.order(self.motor_cmd, [self.mcu.seconds_to_clock(MOTOR_REPORT_S)])
                 except Exception:
                     self.motor_watchers = 0
                     raise
@@ -1049,7 +1117,7 @@ class Ace2k(UnitHealth):
                 self.motor_watchers += 1
         elif self.motor_watchers > 0:
             if self.motor_watchers == 1:
-                self.motor_cmd.send([0])
+                self.link.order(self.motor_cmd, [0])
             self.motor_watchers -= 1
             if self.motor_watchers == 0:
                 self._forget_motor()
@@ -1129,6 +1197,8 @@ class Ace2k(UnitHealth):
 
     def get_status(self, _eventtime: float) -> dict[str, object]:
         return {
+            # False while an optional unit is absent (see ace2k_reconnect.py). Otherwise True.
+            "connected": self.link.online,
             "version": self.version,
             "link_proven": self.link_proven,
             "lanes": [self._lane_status(i, lane) for i, lane in enumerate(self.lanes)],
@@ -1167,6 +1237,9 @@ class Ace2k(UnitHealth):
     )
 
     def cmd_ACEK_STATUS(self, gcmd: GCodeCommand) -> None:
+        if not self.link.online:
+            gcmd.respond_info(f"ace2k: {OFFLINE}")
+            return
         proven = "yes" if self.link_proven else "no"
         lines = [self.lead(f"{self.version}, link proven: {proven}")]
         if self.uid is not None:
@@ -1220,7 +1293,7 @@ class Ace2k(UnitHealth):
             "ace2k_bootloader_enter", "ace2k_bootloader_enter_response accepted=%c"
         )
         try:
-            params = ask(self.printer, self.mcu, cmd, (), "bootloader enter")
+            params = ask(self.link, cmd, (), "bootloader enter")
         except NoAnswerError as e:
             raise gcmd.error(str(e)) from None
         if not params["accepted"]:
@@ -1268,7 +1341,7 @@ class Ace2k(UnitHealth):
             cmd = self.reset_cmd
             if cmd is None:
                 raise gcmd.error("ace2k: this firmware has no counters reset")
-            cmd.send([index])
+            self.link.order(cmd, [index])
             self._drop_scale_changes(index)
             gcmd.respond_info(
                 f"ace2k: counters reset sent ({which}); this firmware does not confirm it"
@@ -1278,7 +1351,7 @@ class Ace2k(UnitHealth):
         # that was accepted since the last report, or one that the unit started itself.
         assert self.reset_query is not None  # _build_commands built it, because reset_confirmed
         try:
-            params = ask(self.printer, self.mcu, self.reset_query, [index], "counters reset")
+            params = ask(self.link, self.reset_query, [index], "counters reset")
         except NoAnswerError as e:
             raise gcmd.error(str(e)) from None
         if not params["accepted"]:
@@ -1297,9 +1370,7 @@ class Ace2k(UnitHealth):
         index = gcmd.get_int("LANE", minval=1, maxval=LANES) - 1
         invert = gcmd.get_int("INVERT", minval=0, maxval=1)
         try:
-            params = ask(
-                self.printer, self.mcu, self.invert_query, [index, invert], "encoder invert"
-            )
+            params = ask(self.link, self.invert_query, [index, invert], "encoder invert")
         except NoAnswerError as e:
             raise gcmd.error(str(e)) from None
         if not params["accepted"]:

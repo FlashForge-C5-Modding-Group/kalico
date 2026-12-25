@@ -83,6 +83,26 @@ NOTICE_KIND_NAMES = frozenset(KIND_NAMES[k] for k in NOTICE_KINDS)
 STALE_SENSORS_KIND = "stopped_sensors"
 # The final kinds that fail a waited move: the errors, and the stale sensors.
 FAILED_KIND_NAMES = ERROR_KIND_NAMES | {STALE_SENSORS_KIND}
+STOPPED_LINK = 2  # the kind of the end of a motion that stopped because the link was lost
+
+
+def lost_event(mode: str | None, seq: int) -> FeedEvent:
+    """Return the final event of a motion that a drop of the link cut off.
+
+    It is stopped_link, which is what the unit does by itself without its host. Nobody knows how
+    far it went, so both distances are None."""
+    return dict(
+        kind=KIND_NAMES[STOPPED_LINK],
+        mode=mode,
+        motor_mm=None,
+        filament_mm=None,
+        seq=seq,
+        stop_by=None,
+        tag_search=False,
+        link_lost=True,
+    )
+
+
 STALE_SENSORS_TEXT = "insert sensors stale (the ADC scan stopped): lanes stopped, starts refused"
 FOLLOW_FMT = "ace2k_feed_follow_set flip_ms=%u take_um=%u tail_um=%u"
 GRIP_FMT = "ace2k_feed_lane_grip lane=%c grip_um=%u"

@@ -51,23 +51,25 @@ import math
 from typing import TYPE_CHECKING, Protocol
 
 try:
-    from .ace2k_link import LANES, constant_or_none, probe_format, subscribe_response
+    from .ace2k_link import LANES, constant_or_none, probe_format
 except ImportError:  # the host tests put klippy/extras on the path and import by bare name
     from ace2k_link import (  # type: ignore[import-not-found, no-redef]
         LANES,
         constant_or_none,
         probe_format,
-        subscribe_response,
     )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from .ace2k_klipper_types import MCU, Command, Config, FeedEvent, GCodeCommand, Params
+    from .ace2k_link import Link
 
     class Unit(Protocol):
         """What this part needs of the unit (``ace2k.Ace2k``)."""
 
+        @property
+        def link(self) -> Link: ...
         @property
         def mcu(self) -> MCU: ...
         @property
@@ -145,6 +147,7 @@ class TagAttribution:
         self.unit_name = unit.name
         printer = config.get_printer()
         self.reactor = printer.get_reactor()
+        self.link = unit.link
         self.head = unit.head
         self.lane_text = unit.lane_text
         self.add_key_cmd = unit.add_key_cmd
@@ -190,10 +193,11 @@ class TagAttribution:
         self.mask: int | None = None
         self.hold = False  # the unit holds the mask: build() reads the constant
         # The lanes the host wants set by hand, each with the time it was wanted, the unit's last
-        # announced mask since the connect (None before the first), and the start-up forgets that
-        # wait for that first one.
+        # announced mask, if it has announced it since the connect or the return of the link, and
+        # the forgets that wait for that first one.
         self.wanted: dict[int, float] = {}
-        self.held: int | None = None
+        self.held = 0
+        self.announced = False
         self.waiting_forgets: dict[int, Callable[[], None]] = {}
         self.in_use_cmd: Command | None = None
         self.by_hand_cmd: Command | None = None
@@ -265,8 +269,8 @@ class TagAttribution:
             return
         self.add_key_cmd(self.confirm_text(), self.keyed)
         self.sent, self.sent_by_tune, self.view_known = self.wire(), False, True
-        self.held = None  # the unit may have reset: its next announcement says what it holds
-        subscribe_response(self.mcu, self._handle_by_hand_state, BY_HAND_STATE_FMT)
+        self.held, self.announced = 0, False  # the unit may have reset
+        self.link.subscribe(self._handle_by_hand_state, BY_HAND_STATE_FMT)
         self.hold = constant_or_none(self.mcu, HOLD_CONSTANT) not in (None, 0)
         if self.mask is not None:
             # Set before the connect: a unit that holds it gets it now, once (it dropped the one
@@ -279,9 +283,9 @@ class TagAttribution:
             # No resend, though an earlier connect to a unit without the hold may have armed one.
             self.reactor.update_timer(self.timer, self.reactor.NEVER)
         if probe_format(self.mcu, REFUSED_FMT)[0] == "ok":
-            subscribe_response(self.mcu, self._handle_refused, REFUSED_FMT)
+            self.link.subscribe(self._handle_refused, REFUSED_FMT)
         if probe_format(self.mcu, TRACE_FMT)[0] == "ok":
-            subscribe_response(self.mcu, self._handle_trace, TRACE_FMT)
+            self.link.subscribe(self._handle_trace, TRACE_FMT)
 
     def _handle_trace(self, params: Params) -> None:
         """Log a step of a confirmation (the serial thread: logging only)."""
@@ -358,6 +362,8 @@ class TagAttribution:
         ):
             raise ValueError(f"lane {lane_index!r} is not 0..{LANES - 1}")
         self.wanted[lane_index] = self.reactor.monotonic()
+        if not self.link.online:
+            self.held &= ~(1 << lane_index)  # wanted anew: the mark from before the drop is over
         if self.present:
             self._send_by_hand(lane_index)
 
@@ -372,14 +378,14 @@ class TagAttribution:
         since the connect, it waits for it."""
         if not self.present:
             forget()
-        elif self.held is None:
+        elif not self.announced:
             self.waiting_forgets[lane_index] = forget
         elif not self.held >> lane_index & 1:
             forget()
 
     def _handle_by_hand_state(self, params: Params) -> None:
         mask = params["mask"]
-        self.reactor.register_async_callback(lambda _e: self._by_hand_state(mask))
+        self.link.later(lambda _e: self._by_hand_state(mask))
 
     def _by_hand_state(self, mask: int) -> None:
         """Take the unit's announcement of the lanes it holds a mark on.
@@ -388,12 +394,12 @@ class TagAttribution:
         is one whose bay reads empty more than EMPTY_DROP_S after it was wanted: no strand came.
         Any other wanted lane the unit does not hold is sent again. The forgets that waited for
         the first announcement run for the lanes it does not hold."""
-        before, self.held = self.held, mask
+        before, self.held, self.announced = self.held, mask, True
         now = self.reactor.monotonic()
         for lane, since in sorted(self.wanted.items()):
             if mask >> lane & 1:
                 continue
-            gone = before is not None and before >> lane & 1
+            gone = before >> lane & 1
             if gone or (self._empty(lane) and now - since > EMPTY_DROP_S):
                 del self.wanted[lane]
             else:
@@ -410,13 +416,12 @@ class TagAttribution:
         self.reactor.update_timer(self.timer, self.reactor.monotonic() + REFRESH_S)
 
     def _send_by_hand(self, lane: int) -> None:
-        assert self.by_hand_cmd is not None
-        self.by_hand_cmd.send([lane])
+        # An offline unit gets it after its return: its next announcement shows that it lacks it.
+        self.link.tell(self.by_hand_cmd, [lane])
 
     def _send_mask(self) -> None:
         if self.mask is not None:
-            assert self.in_use_cmd is not None
-            self.in_use_cmd.send([self.mask])
+            self.link.tell(self.in_use_cmd, [self.mask])  # an offline unit gets it in link_back
 
     def _feed_event(self, lane: int, event: FeedEvent) -> None:
         """A ``stopped_link`` of this unit: the unit took the link for lost and dropped the mask.
@@ -424,6 +429,8 @@ class TagAttribution:
         Every moving lane stops on one loss, so the lanes of one reactor pass share one resend."""
         if event.get("unit") != self.unit_name or event["kind"] != "stopped_link":
             return
+        if event.get("link_lost"):
+            return  # the host's own event: the unit is offline, and gets the mask in link_back
         first = not self.stopped_lanes
         self.stopped_lanes.add(lane)
         if first:
@@ -443,6 +450,23 @@ class TagAttribution:
             ", ".join(self.lane_text(lane) for lane in lanes),
         )
         self._send_mask()
+
+    def link_lost(self) -> None:
+        """Wait for the unit's next announcement, as its link has dropped.
+
+        A lane that lost its strand meanwhile then shows as one whose bit went clear."""
+        self.announced = False
+        self.waiting_forgets = {}
+
+    def link_back(self) -> None:
+        """Send the mask and the numbers in force again, as the unit may lack them.
+
+        The lanes set by hand go out at its next announcement."""
+        if not self.present:
+            return
+        self._send_mask()
+        if self.view_known:
+            self.link.tell(self.confirm_cmd, self.sent)
 
     def _refresh(self, eventtime: float) -> float:
         self._send_mask()
@@ -478,8 +502,7 @@ class TagAttribution:
         self.leg_mm, self.speed_mm_s, self.passive_mm = leg, speed, passive
         self.follows, self.window_mm, self.passive_max_mm = follows, window, passive_max
         self.sent, self.sent_by_tune, self.view_known = self.wire(), True, True
-        assert self.confirm_cmd is not None
-        self.confirm_cmd.send(list(self.sent))
+        self.link.order(self.confirm_cmd, self.sent)
         return (
             f"ace2k: tag confirmation sent: leg {leg:g} mm, speed {speed:g} mm/s,"
             f" passive minimum {passive:g} mm, follows {follows}, window {window:g} mm,"

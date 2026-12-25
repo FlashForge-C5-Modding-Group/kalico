@@ -4,20 +4,33 @@ They are the constants of the link to the unit (lane count and report periods) a
 function that holds the unit's one mutex. They also include the dictionary probes that refuse a
 firmware from another commit, and the refusal that a start can end in.
 
+``Link`` says whether the unit is connected, and every command to the unit goes through it. On an
+MCU that Klipper cannot run without, the unit is always connected and the link changes nothing.
+On a Kalico MCU with ``is_non_critical: True`` the unit can be absent at the start, drop and come
+back (see ``ace2k_reconnect.py``).
+
 This module imports no other ace2k module, so every other module can import it. ``ace2k.py``
 re-exports its names.
 """
 
 from __future__ import annotations
 
-import weakref
+import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Callable, TypedDict
 
 import msgproto  # klippy's own: the message parser's error class
 
 if TYPE_CHECKING:
-    from .ace2k_klipper_types import MCU, Command, Mutex, Params, Printer, QueryCommand
+    from .ace2k_klipper_types import (
+        MCU,
+        Command,
+        GCodeCommand,
+        Mutex,
+        Params,
+        Printer,
+        QueryCommand,
+    )
 
 
 class EnvState(TypedDict):
@@ -135,36 +148,184 @@ class NoAnswerError(RuntimeError):
     """A query that the unit did not answer within the retries of the transport."""
 
 
-# One mutex per unit, shared by the queries of every module (see ask).
-_QUERY_MUTEXES: weakref.WeakKeyDictionary[MCU, Mutex] = weakref.WeakKeyDictionary()
+OFFLINE = "the ACE is not connected"
 
 
-def query_mutex(printer: Printer, mcu: MCU) -> Mutex:
-    """Return the mutex that every query to this unit holds while it is in flight."""
-    mutex = _QUERY_MUTEXES.get(mcu)
-    if mutex is None:
-        mutex = _QUERY_MUTEXES[mcu] = printer.get_reactor().mutex()
-    return mutex
+class UnitOffline(NoAnswerError):  # noqa: N818 — it names the state of the unit
+    """The unit is not connected, or dropped before it answered. Nothing more is sent."""
+
+    def __init__(self) -> None:
+        super().__init__(f"ace2k: {OFFLINE}")
 
 
-def ask(
-    printer: Printer, mcu: MCU, query: QueryCommand, data: Sequence[object], what: str
-) -> Params:
+class Link:
+    """Whether one unit is connected, and the one way to talk to it.
+
+    ``optional`` is True for an MCU that Klipper can run without (Kalico's is_non_critical). For
+    any other MCU ``online`` is always True, and nothing here changes what is sent or raised.
+
+    An optional unit is online once it is proven (``up``), and not before: Kalico says that it is
+    connected as soon as its port exists, before anyone knows which unit answers there.
+
+    ``session`` grows at every loss of the link. Work that waited across one belongs to an older
+    session, and ends there."""
+
+    def __init__(self, printer: Printer, mcu: MCU) -> None:
+        self.optional = bool(getattr(mcu, "is_non_critical", False))
+        self.session = 0
+        self._online = not self.optional
+        self._mcu = mcu
+        self._reactor = printer.get_reactor()
+        # Every query to the unit, of any module, holds this while it is in flight.
+        self.mutex: Mutex = self._reactor.mutex()
+        self.command_error = printer.command_error
+        # Hears of an error of a config callback (see configure).
+        self.config_failed: Callable[[Exception], None] = lambda _error: None
+
+    @property
+    def absent(self) -> bool:
+        """True while Kalico itself has no connection to the MCU, or is still setting one up.
+
+        Kalico clears its disconnected flag before it has identified and configured the MCU."""
+        return self.optional and bool(
+            getattr(self._mcu, "non_critical_disconnected", False)
+            or getattr(self._mcu, "_reconnecting", False)
+        )
+
+    @property
+    def online(self) -> bool:
+        return self._online and not self.absent
+
+    def up(self) -> None:
+        """Take the unit as proven. From here on commands go out and reports come in."""
+        self._online = True
+
+    def down(self) -> bool:
+        """Take the unit as gone, and start a new session. Return True if it was proven."""
+        was, self._online = self._online, False
+        self.session += 1
+        return was
+
+    def check(self) -> None:
+        """Raise UnitOffline if the unit is not connected."""
+        if not self.online:
+            raise UnitOffline()
+
+    def tell(self, cmd: Command | None, data: Sequence[object] = ()) -> None:
+        """Send a housekeeping command from a timer or a callback.
+
+        To a unit that is offline, nothing is sent. On an optional unit this never raises."""
+        if not self.online:
+            return
+        try:
+            assert cmd is not None  # the connect built it, because the caller checked its subsystem
+            cmd.send(list(data))
+        except Exception:
+            if not self.optional:
+                raise
+            logging.exception("ace2k: a command was not sent")
+
+    def order(self, cmd: Command | None, data: Sequence[object] = ()) -> None:
+        """Send a command that a caller asked for. Raise UnitOffline if the unit is offline."""
+        self.check()
+        assert cmd is not None  # as in tell
+        try:
+            cmd.send(list(data))
+        except self.command_error as e:
+            if not self.optional:
+                raise
+            raise UnitOffline() from e
+
+    def prove(self, query: QueryCommand, session: int) -> Params:
+        """Send a query that proves the link, before the unit counts as online. Only for that.
+
+        No answer raises Klipper's own command_error. Raise UnitOffline once ``session`` is over."""
+        return self._ask(query, (), lambda: not self.absent and session == self.session)
+
+    def _ask(self, query: QueryCommand, data: Sequence[object], live: Callable[[], bool]) -> Params:
+        """Send a query with no other in flight. Raise UnitOffline when the link is not ``live``."""
+        with self.mutex:
+            if not live():
+                raise UnitOffline()
+            try:
+                reply: Params = query.send(list(data))
+            except self.command_error as e:
+                if live():
+                    raise
+                raise UnitOffline() from e
+            if not live():
+                raise UnitOffline()
+            return reply
+
+    def configure(self, build: Callable[[], None]) -> None:
+        """Register ``build`` as a config callback of the MCU.
+
+        When the unit returns, Kalico only logs its error and tries again and again."""
+
+        def run() -> None:
+            try:
+                build()
+            except Exception as e:
+                self.config_failed(e)
+                raise
+
+        self._mcu.register_config_callback(run if self.optional else build)
+
+    def later(self, cb: Callable[[float], object]) -> None:
+        """Hand work of the serial thread to the reactor, unless the link drops before it runs."""
+        session = self.session
+
+        def run(eventtime: float) -> None:
+            if self.online and session == self.session:
+                cb(eventtime)
+
+        self._reactor.register_async_callback(run)
+
+    def subscribe(self, cb: Callable[[Params], object], msgformat: str) -> None:
+        """Register ``cb`` for a report (see subscribe_response), but not while the unit is offline.
+
+        A report can come before the unit is proven. It may then be of another unit."""
+
+        def handle(params: Params) -> None:
+            if self.online:
+                cb(params)
+
+        subscribe_response(self._mcu, handle, msgformat)
+
+    def gate(self, func: Callable[[GCodeCommand], None]) -> Callable[[GCodeCommand], None]:
+        """Return the handler of a G-code that needs the unit: offline, it is the G-code's error.
+
+        A link that drops while the command runs is that error too. Klipper would shut down on any
+        other exception."""
+        if not self.optional:
+            return func
+
+        def run(gcmd: GCodeCommand) -> None:
+            try:
+                self.check()
+                func(gcmd)
+            except UnitOffline as e:
+                raise gcmd.error(str(e)) from None
+
+        return run
+
+
+def ask(link: Link, query: QueryCommand, data: Sequence[object], what: str) -> Params:
     """Send a query and return its answer, with one query to the unit in flight at a time.
 
     Klipper keeps one handler per response name. Two overlapping queries with the same name, for
     example one from a timer and one from a G-code, would take each other's answer.
     If the transport fails (the printer's command_error, or the unit stays silent through the
     retries), this raises NoAnswerError. Its text names what was asked. The bare error is not
-    raised, because it would take down the reactor when a timer raises it."""
-    with query_mutex(printer, mcu):
-        try:
-            reply: Params = query.send(list(data))
-        except printer.command_error as e:
-            raise NoAnswerError(
-                f"ace2k: {what}: no answer from the unit; check the link ({e})"
-            ) from e
-        return reply
+    raised, because it would take down the reactor when a timer raises it.
+
+    To a unit that is offline, nothing is sent, and this raises UnitOffline. It also raises it when
+    the link drops while the query waits for its turn or for its answer."""
+    session = link.session
+    try:
+        return link._ask(query, data, lambda: link.online and session == link.session)
+    except link.command_error as e:
+        raise NoAnswerError(f"ace2k: {what}: no answer from the unit; check the link ({e})") from e
 
 
 def probe_format(mcu: MCU, msgformat: str) -> tuple[str, str]:
