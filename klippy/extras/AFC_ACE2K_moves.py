@@ -37,6 +37,8 @@ TEXT = {
     "timeout": "the filament did not get as far as it should",
     "blocked": "something in the tube blocks the filament",
     "runout": "the spool ran out",
+    "unload_incomplete": "the ACE can't wind the last bit out. Pull it out of "
+    "the slot by hand, and cut off its tip",
     "stopped": "the ACE was stopped",
     "stopped_link": OFFLINE,
     "stopped_sensors": SENSORS_STOPPED,

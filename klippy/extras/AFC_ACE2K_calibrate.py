@@ -84,7 +84,7 @@ class Calibration:
             if not loaded or not lane.tool_loaded:  # AFC has said why
                 raise MoveFailed(lane, "it wasn't loaded into its head")
             head.to_bucket()
-            head.heat(self.afc.lane_load_temp(lane))
+            head.heat(head.load_temp)
             with head.wheel_quiet():
                 self.afc.run_script(
                     f"ACEK_CALIBRATE_ENCODER LANE={lane.index} AUTO=1",

@@ -278,7 +278,7 @@ class LoadTest(MovesTest):
         self.assertCounts(pauses=0)
 
     def test_the_heat_of_a_load(self):
-        """A print keeps its own, unless the filament would not melt. AFC heats
+        """A print keeps its own, unless it is too cold for a load. AFC heats
         nothing then: the file does."""
         for material, load_temp, target, printing, after in (
             ("PLA", None, 0.0, True, 210.0),
@@ -286,9 +286,13 @@ class LoadTest(MovesTest):
             ("PLA", None, 206.0, True, 206.0),
             ("PLA", None, 230.0, True, 230.0),
             ("PLA", None, 150.0, False, 210.0),  # for the purge that follows
-            ("PLA", 190.0, 0.0, False, 190.0),
+            # The spool says 190, too cold to push it in. A print gets its
+            # own temperature back
+            ("PLA", 190.0, 0.0, False, 210.0),
             ("PLA", 190.0, 195.0, True, 195.0),
+            ("PLA", 240.0, 0.0, False, 240.0),
             ("PETG", 250.0, 230.0, True, 230.0),
+            (None, None, 0.0, False, 235.0),  # AFC's default
         ):
             with self.subTest(material, load_temp=load_temp, target=target):
                 m = self.parked(1689.0)
@@ -301,11 +305,44 @@ class LoadTest(MovesTest):
                     self.load()
                 self.assertLoaded()
                 self.assertHeat(after)
-                least = min(load_temp or 210.0, 230.0)
+                least = 250.0 if material == "PETG" else 210.0
                 self.assertGreaterEqual(min(m.temps), least - 5.0)
                 self.assertLess(max(m.temps), max(after, least) + 1.0)
-                self.assertEqual(wait.called, target < 190.0)
+                self.assertEqual(wait.called, target < least - 5.0)
                 self.assertCounts(pauses=0)
+
+    def test_a_hot_head_that_would_cool(self):
+        """AFC has set the 190 C of the spool, and the head is still hot when
+        the filament gets there. It must not cool to them on the way in."""
+        m = self.parked()
+        self.lane().extruder_temp = 190.0
+        heater = m.extruders[0].heater
+
+        def still_hot() -> None:
+            self.assertHeat(190.0)
+            heater.temp, heater.since = 230.0, m.reactor.now
+
+        self.load(when=lambda: self.fake.tip_mm > 1500.0, then=still_hot)
+        self.assertLoaded()
+        self.assertGreaterEqual(min(m.temps), 205.0)
+        self.assertHeat(210.0)
+
+    def test_the_print_gets_its_heat_back(self):
+        """The hotter one of spool and material wins, but only for the load.
+        A paused print is one too."""
+        for state, load_temp, target, hot in (
+            ("printing", 240.0, 200.0, 240.0),
+            ("paused", 190.0, 193.0, 210.0),
+        ):
+            with self.subTest(state):
+                m = self.parked()
+                self.lane().extruder_temp = load_temp
+                self.set_heat(target)
+                m.print_state = state
+                self.load()
+                self.assertLoaded()
+                self.assertGreaterEqual(min(m.temps), hot - 5.0)
+                self.assertHeat(target)
 
     def test_a_print_that_still_heats(self):
         """Its own temperature is waited for, not the spool's."""
@@ -377,7 +414,13 @@ class LoadTest(MovesTest):
     def test_a_failed_load_in_a_print(self):
         """The head cools, and RESUME heats it before it purges: also if the
         file had not heated it, and if the print was paused before."""
-        for target, paused in ((0.0, False), (230.0, False), (230.0, True)):
+        for target, paused, after in (
+            (0.0, False, 210.0),
+            (100.0, False, 210.0),  # only kept warm
+            (200.0, False, 200.0),  # the load itself needs more
+            (230.0, False, 230.0),
+            (230.0, True, 230.0),
+        ):
             with self.subTest(target=target, paused=paused):
                 m = self.parked()
                 m.print_state = "printing"
@@ -390,7 +433,7 @@ class LoadTest(MovesTest):
                 self.assertHeat(0.0)
                 self.do("RESUME")
                 self.assertEqual(m.turned, [(20.0, 5.0)])
-                self.assertHeat(target or 210.0)
+                self.assertHeat(after)
 
     def test_a_pause_that_fails(self):
         """What AFC knows of the lane is right and saved all the same."""
@@ -940,6 +983,34 @@ class UnloadTest(MovesTest):
         self.assertParked()
         self.assertCounts(clears=1)
 
+    def test_the_wipe(self):
+        """While the tip sets, so the nozzle is still hot. Not in a print. The
+        fan stays at full speed for the pull, also after the wipe."""
+        for state, wipe_s, wipes in (
+            ("standby", 7.0, 1),
+            ("complete", 0.0, 1),  # its switch is off
+            ("printing", 7.0, 0),
+            ("paused", 7.0, 0),
+        ):
+            with self.subTest(state):
+                m = self.in_head()
+                m.print_state, m.wipe_s = state, wipe_s
+                pulled = []
+                self.unload(
+                    when=lambda: len(m.turned) == len(LEFT),
+                    then=lambda: pulled.extend((m.reactor.now, m.fan_speed)),
+                )
+                self.assertParked()
+                self.assertHeadLeft()
+                self.assertEqual(pulled[1], 1.0)
+                self.assertEqual(len(m.wipes), wipes)
+                for at, target, moves in m.wipes:
+                    self.assertEqual((target, moves), (0.0, len(TIP_FORM)))
+                    # The pull comes right after it, but not before 5 s
+                    self.assertAlmostEqual(
+                        pulled[0] - at, max(wipe_s, 5.0), delta=0.3
+                    )
+
     def test_unload_of_the_users_own_macro(self):
         """AFC takes the lane out of the head, and nobody stops the follow."""
         m = self.in_head()
@@ -1036,6 +1107,16 @@ class OldEndTest(MovesTest):
                 # The buffer and the slack of the tube take the forming
                 self.assertLessEqual(self.fake.max_strain_mm, 40.0)
                 self.assertANewSpoolLoads()
+
+    def test_the_ace_waits_for_the_wipe(self):
+        """Its rollback would pull at a tip that the head still holds."""
+        m = self.ran_out(20.0, False)
+        ends = []
+        self.unload(
+            when=lambda: self.mode() == "rollback",
+            then=lambda: ends.append(m.reactor.now),
+        )
+        self.assertGreaterEqual(ends[0] - m.wipes[0][0], m.wipe_s)
 
     def test_the_unload_of_a_held_end_fails(self):
         """The ACE can't push it back in, so there is no second try."""
@@ -1233,7 +1314,12 @@ class OtherMovesTest(MovesTest):
 
     def test_eject_fails(self):
         """AFC must not take the lane for empty."""
-        for how in ("link", "stuck", "done"):
+        for how, error in (
+            ("link", "lane1: "),
+            ("stuck", "lane1: "),
+            ("done", "lane1: "),
+            ("unload_incomplete", "by hand, and cut off its tip"),
+        ):
             with self.subTest(how):
                 m = self.parked()
                 start = m.ace.feed.start_move
@@ -1246,11 +1332,11 @@ class OtherMovesTest(MovesTest):
                     self.eject(
                         when=lambda: self.mode() == "unload",
                         then=m.ace.link_down,
-                        error="lane1: ",
+                        error=error,
                     )
                 else:
                     m.ace.feed.start_move = start_move
-                    self.eject(error="lane1: ")
+                    self.eject(error=error)
                 lane = self.lane()
                 self.assertEqual(lane.status, AFCLaneState.LOADED)
                 self.assertEqual(lane.material, "PLA")

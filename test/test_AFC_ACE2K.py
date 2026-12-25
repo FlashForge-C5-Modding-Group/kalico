@@ -87,6 +87,7 @@ detection_length: 50
 pause_on_runout: False
 runout_gcode: C5_WHEEL_CLOG TOOL={i}
 """
+LEAD_S = 0.25  # how far ahead Kalico queues what follows a pause
 LANES = [LANE.format(n=i + 1, i=i, suffix=i if i else "") for i in range(4)]
 
 
@@ -110,7 +111,7 @@ class VirtualReactor(reactor.SelectReactor):
 
 
 class FakeHeater:
-    """It changes by 5 C a second."""
+    """It heats by 5 C a second, and cools by 2 as the real one does."""
 
     # The printer's config lets a cold head turn
     min_extrude_temp, can_extrude = -200.0, True
@@ -124,11 +125,11 @@ class FakeHeater:
         self.target_temp, self.since = temp, self.reactor.monotonic()
 
     def now(self) -> float:
-        change = 5.0 * (self.reactor.monotonic() - self.since)
+        seconds = self.reactor.monotonic() - self.since
         target = max(self.target_temp, 25.0)
         if target > self.temp:
-            return min(target, self.temp + change)
-        return max(target, self.temp - change)
+            return min(target, self.temp + 5.0 * seconds)
+        return max(target, self.temp - 2.0 * seconds)
 
     def get_temp(self, eventtime: float) -> tuple[float, float]:
         return self.now(), self.target_temp
@@ -174,17 +175,21 @@ class Machine(klippy.printer.Printer):
         ]
         self.mounted = 0  # the head, from 0
         self.at_bucket = False
+        self.wipe_s = 7.0
         self.print_state = "standby"
         self.fan_speed = 0.3
         self.pause_error: str | None = None
         self.e_mm = 0.0
         self.moves: list[tuple[float, float]] = []  # that wait
+        self.queue_end = 0.0  # of the wipe's moves and the fan's changes
         # What happened: the extruder's moves with the temperature at each, the
         # fan's speeds with the heater's target at each
         self.turned: list[tuple[float, float]] = []
         self.temps: list[float] = []
         self.fan_speeds: list[float] = []
         self.fan_targets: list[float] = []
+        # For each wipe: when, the heater's target, and the moves before it
+        self.wipes: list[tuple[float, float, int]] = []
         self.most_hot = 0  # heads at a time
         self.pauses = 0
         self.clogs: list[int] = []  # the wheel alarms that ran
@@ -265,6 +270,7 @@ class Machine(klippy.printer.Printer):
             "RESUME": self._cmd_resume,
             "SET_FAN_SPEED": self._cmd_fan,
             "C5_MOVE_TO_PURGE_BUCKET": self._cmd_bucket,
+            "C5_PURGE_WIPE_NOW": self._cmd_wipe,
             "C5_WHEEL_CLOG": lambda gcmd: self.clogs.append(
                 gcmd.get_int("TOOL")
             ),
@@ -308,13 +314,35 @@ class Machine(klippy.printer.Printer):
         self.print_state = "printing"
 
     def _cmd_fan(self, gcmd) -> None:
-        self.fan_speed = gcmd.get_float("SPEED")
-        self.fan_speeds.append(self.fan_speed)
+        self.fan_speeds.append(gcmd.get_float("SPEED"))
+        self._queue_fan(self.fan_speeds[-1])
         heater = self.extruders[self.mounted].heater
         self.fan_targets.append(heater.target_temp)
 
+    def _queue_fan(self, speed: float) -> None:
+        """It changes after the moves before it. Until then its status shows
+        the old speed."""
+        self.queue_end = max(self.queue_end, self.reactor.now + LEAD_S)
+        self.reactor.register_callback(
+            lambda eventtime: setattr(self, "fan_speed", speed),
+            self.queue_end - 0.01,
+        )
+
     def _cmd_bucket(self, gcmd) -> None:
         self.at_bucket = True
+
+    def _cmd_wipe(self, gcmd) -> None:
+        """As the real one: it only queues, and puts the fan back."""
+        assert self.at_bucket
+        heater = self.extruders[self.mounted].heater
+        self.wipes.append(
+            (self.reactor.now, heater.target_temp, len(self.turned))
+        )
+        if self.wipe_s:
+            before = self.fan_speed
+            self._queue_fan(1.0)
+            self.queue_end += self.wipe_s
+            self._queue_fan(before)
 
     def _set_temperature(self, heater, temp, wait=False) -> None:
         heater.set(temp)
@@ -328,6 +356,8 @@ class Machine(klippy.printer.Printer):
             self.moves.append((mm, speed))
 
     def _wait_moves(self) -> None:
+        if self.queue_end > self.reactor.now:
+            self.reactor.pause(self.queue_end)
         while self.moves:
             mm, speed = self.moves.pop(0)
             self.turned.append((mm, speed))

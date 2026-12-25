@@ -17,6 +17,7 @@ from extras.ace2k_dryer import REPORT_S, DryerRefused
 from extras.ace2k_feed_motion import CMD_MODES, STARTED_MODES
 from extras.ace2k_feed_proto import ERROR_KIND_NAMES, Move, lost_event
 from extras.ace2k_link import LANES, FeedRefused, NoAnswerError, UnitOffline
+from extras.ace2k_tags.base import SpoolRecord
 
 STEP_S = 0.05  # how finely a move runs
 LANES_REPORT_S = 1.0
@@ -75,6 +76,8 @@ class FakeLane:
         self.proof_s = 0.0  # how long the ACE stops the pull, to prove it
         self.unread = 0  # so many times it passes without a read
         self.uid: str | None = None  # what the reader has read
+        # What ace2k makes of the tag. Of one it can't decode, only the UID
+        self.record = SpoolRecord("uid", "").as_dict()
         self.by_hand = False  # restored: read again only after a forget
         # What the next start and the next move do
         self.next_start: Exception | None = None
@@ -524,7 +527,10 @@ class FakeAce2k:
             "error": lane.reported.get("error"),
             "encoder_mm": lane.reported.get("encoder_mm"),
             "scale_source": lane.scale_source,
-            "tag": {"uid": lane.uid},
+            "tag": {
+                "uid": lane.uid,
+                "record": lane.record if lane.uid else None,
+            },
         }
 
     def _report_lanes(self, eventtime: float) -> float:

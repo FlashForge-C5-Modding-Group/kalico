@@ -6,6 +6,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator
 
+from extras.AFC import _material_temp
 from extras.AFC_ACE2K_moves import MoveFailed
 from extras.AFC_ACE2K_settings import TIP_COOL_S, TIP_FORM, Settings
 
@@ -33,12 +34,17 @@ class Head:
         self.wheel = next(
             (w for _, w in wheels if w.extruder_name == name), None
         )
-        load_temp = afc.lane_load_temp(lane)
-        self.tip_temp = settings.tip_temp(lane.material, load_temp)
-        self.hot_from = min(load_temp, self.tip_temp) - afc.temp_wait_tolerance
-        # What a print has set stays, unless the filament would not melt
+        # What a spool says can be too cold to push it in: at least the
+        # temperature of its material
+        usual = _material_temp(
+            lane.material or "", tuple(afc.default_material_temps or ())
+        )
+        self.load_temp = max(afc.lane_load_temp(lane), usual or 0.0)
+        self.tip_temp = settings.tip_temp(lane.material, self.load_temp)
+        self.hot_from = self.load_temp - afc.temp_wait_tolerance
+        # What a print has set stays, unless it is too cold for a load
         self.before = target = self.heater.target_temp
-        self.temp = target if target >= self.hot_from else load_temp
+        self.temp = target if target >= self.hot_from else self.load_temp
 
     def to_bucket(self) -> None:
         """Bring the head over the purge bucket: every use of it can ooze."""
@@ -51,10 +57,11 @@ class Head:
         self.afc.move_e_pos(mm, speed, "ACE2K", wait_tool=True)
 
     def warm_up(self) -> None:
-        """Heat the head unless its filament melts. In a print AFC leaves that
-        to the file, and Kalico turns a cold extruder on this printer."""
+        """Heat the head unless it is hot enough, and will not get too cold
+        on the way. In a print AFC leaves that to the file, and Kalico turns a
+        cold extruder on this printer."""
         now = self.afc.reactor.monotonic()
-        if self.heater.get_temp(now)[0] < self.hot_from:
+        if min(self.heater.get_temp(now)) < self.hot_from:  # or its target
             self.heat(self.temp)
 
     def heat(self, temp: float) -> None:
@@ -66,7 +73,7 @@ class Head:
 
     def restore_print_temp(self) -> None:
         """Give the print its own temperature back, if the load raised it."""
-        if self.before > 0.0:
+        if self.before > 0.0 and self.afc.function.in_print():
             self.set_heater(self.before)
 
     def off(self) -> None:
@@ -93,7 +100,8 @@ class Head:
 
     @contextmanager
     def tip_formed(self) -> Iterator[None]:
-        """Form the tip and let it set. The fan blows until the block ends."""
+        """Form the tip and let it set, and wipe the nozzle meanwhile. The fan
+        blows until the block ends."""
         for mm, speed in TIP_FORM:
             self.extrude(mm, speed)
         self.off()
@@ -102,7 +110,15 @@ class Head:
         before = fan.get_status(reactor.monotonic())["speed"]
         try:
             self._set_fan(1.0)
-            reactor.pause(reactor.monotonic() + TIP_COOL_S)
+            set_at = reactor.monotonic() + TIP_COOL_S
+            if not self.afc.function.in_print():
+                # The wipe puts the fan back to what it finds: to full speed,
+                # if the command above has run
+                self.afc.toolhead.wait_moves()
+                self.afc.run_script("C5_PURGE_WIPE_NOW", gcmd=self.gcmd)
+                # It only queues its moves, and the ACE doesn't wait for them
+                self.afc.toolhead.wait_moves()
+            reactor.pause(set_at)
             yield
         finally:
             self._set_fan(before)

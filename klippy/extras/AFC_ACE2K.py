@@ -408,8 +408,10 @@ class afcACE2K(afcUnit):
             self._report_lane(lane, gcmd)  # before a PAUSE that may fail
             in_print = self.function.in_print()
             if in_print:
-                # RESUME heats to what PAUSE finds here
-                head.set_heater(head.temp)
+                # RESUME heats to what PAUSE finds here: the print's own, if
+                # the file had heated the head
+                heated = head.before >= self.settings.heated_from
+                head.set_heater(head.before if heated else head.temp)
             try:
                 self.afc.error.AFC_error(f"{text}.", pause=in_print, gcmd=gcmd)
             finally:

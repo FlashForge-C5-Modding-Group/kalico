@@ -11,7 +11,8 @@ if TYPE_CHECKING:
 
 # The tip moves for the Creator 5's hotend, tested as a set: (mm, mm/s) of the
 # extruder. The first list forms the tip. Then the heater goes off, the fan
-# blows for TIP_COOL_S, and the last move pulls the tip out of the gears.
+# blows for TIP_COOL_S or as long as the wipe takes, and the last move pulls
+# the tip out of the gears.
 TIP_FORM = (
     (10.0, 7.0),
     (-30.0, 30.0),

@@ -96,6 +96,20 @@ class CalibrateTest(base.Ace2kTest):
                 alarm = self.m.wheel(0).runout_helper
                 self.assertTrue(alarm.sensor_enabled)
 
+    def test_a_spool_that_says_too_cold(self):
+        self.begin(1)
+        self.lane().extruder_temp = 190.0
+        self.calibrate(1)
+        self.assertCalibrated(1)
+
+    def test_a_head_still_hot_from_another_material(self):
+        """It calibrates at the temperature of this lane's filament."""
+        self.begin(1)
+        self.m.extruders[0].heater.set(260.0)
+        self.run_for(60.0)
+        self.calibrate(1)
+        self.assertCalibrated(1)
+
     def test_all(self):
         """One after the other, and one hot head at a time. It loads what is
         not in its head."""
