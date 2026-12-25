@@ -1500,9 +1500,13 @@ class afc:
             # cross the print below its last layer
             newpos[2] = self.move_z_pos(target[2] + self.z_hop, "restore_pos")
 
-        # Move to previous x,y location
-        newpos[:2] = target[:2]
-        self.gcode_move.move_with_transform(newpos, self._get_resume_speed() )
+        # Move to previous x,y location. On a Creator 5 the toolchanger gives the way there, so the
+        # head never cuts past the docked tools
+        creator5 = self.printer.lookup_object('creator5_toolchanger', None)
+        route = creator5.return_route(newpos, target) if creator5 else [target[:2]]
+        for point in route:
+            newpos[:2] = point
+            self.gcode_move.move_with_transform(newpos, self._get_resume_speed() )
         self.function.log_toolhead_pos("Resume prev xy: ")
 
         # Update GCODE STATE variables

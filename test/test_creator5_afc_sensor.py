@@ -668,7 +668,8 @@ class Creator5AfcSensorTest(unittest.TestCase):
         afc.afcDeltaTime.log_total_time.assert_called_once_with(
             'Total change time:')
 
-    def _restore_afc(self, current_z, old_offset, new_offset):
+    def _restore_afc(self, current_z, old_offset, new_offset, start=(300., 50.),
+                     saved=(100., 100.), xy_shift=(0., 0.), toolchanger=None):
         restore = load_method('AFC.py', 'afc', 'restore_pos', {
             'round_floats': lambda value: value,
             'State': types.SimpleNamespace(RESTORING_POS='restoring',
@@ -676,13 +677,15 @@ class Creator5AfcSensorTest(unittest.TestCase):
             'get_gcode_absolute_extrude': lambda gcode_move: True,
             'set_gcode_absolute_extrude': lambda gcode_move, value: None})
         afc = mock.Mock()
+        afc.printer.lookup_object = lambda name, default=None: (
+            toolchanger if name == 'creator5_toolchanger' else default)
         afc.position_saved = True
         afc.z_hop = .4
-        afc.last_gcode_position = [100., 100., 12. + old_offset, 50.]
+        afc.last_gcode_position = [*saved, 12. + old_offset, 50.]
         afc.homing_position = [0., 0., old_offset, 0.]
         afc.base_position = [0., 0., old_offset, 0.]
-        afc.gcode_move.homing_position = [0., 0., new_offset, 0.]
-        afc.gcode_move.last_position = [300., 50., current_z, 50.]
+        afc.gcode_move.homing_position = [*xy_shift, new_offset, 0.]
+        afc.gcode_move.last_position = [*start, current_z, 50.]
         moves = []
         afc.gcode_move.move_with_transform.side_effect = (
             lambda pos, speed: moves.append(list(pos[:3])))
@@ -709,6 +712,61 @@ class Creator5AfcSensorTest(unittest.TestCase):
         moves = self._restore_afc(20., 3.03, 3.2429)
         self.assertEqual(moves[0], [100., 100., 20.])
         self.assertAlmostEqual(moves[1][2], 12. + 3.2429)
+
+    # Creator 5: where the head is after each tool's pickup (dock less the
+    # 60 mm pullback), and the way back from there
+    PICKED_UP = [(238.219, 56.472), (238.605, 107.1),
+                 (238.2, 156.92), (238.238, 207.14)]
+    PURGE_SPOT = (276., 257.)
+
+    def _creator5_return(self, start, saved):
+        # The T3 to T0 nozzle offset difference in Y, as the largest shift
+        shift = (-.3, 2.33)
+        toolchanger = types.SimpleNamespace(approach_x=250.)
+        toolchanger.return_route = types.MethodType(load_method(
+            'creator5_toolchanger.py', 'Creator5Toolchanger',
+            'return_route'), toolchanger)
+        moves = self._restore_afc(20., 3.03, 3.2429, start, saved, shift,
+                                  toolchanger)
+        end = (saved[0] + shift[0], saved[1] + shift[1])
+        for actual, expected in zip(moves[-1][:2], end):
+            self.assertAlmostEqual(actual, expected)
+        # No Z change until the head is back over the saved X/Y
+        self.assertEqual({move[2] for move in moves[:-1]}, {20.})
+        path = [tuple(start)] + [tuple(move[:2]) for move in moves[:-1]]
+        for (x1, y1), (x2, y2) in zip(path, path[1:]):
+            if max(x1, x2) > 250.001:
+                self.assertAlmostEqual(
+                    y1, y2, msg='Y move beside the docks: %s' % (path,))
+        return path[1:]
+
+    def test_creator5_return_to_the_purge_spot_keeps_clear_of_the_docks(self):
+        for tool, start in enumerate(self.PICKED_UP):
+            with self.subTest(tool=tool):
+                self._creator5_return(start, self.PURGE_SPOT)
+
+    def test_creator5_return_from_the_purge_spot_keeps_clear_of_the_docks(self):
+        for saved in ((240., 60.), (128., 128.), (255., 100.)):
+            with self.subTest(saved=saved):
+                self._creator5_return(self.PURGE_SPOT, saved)
+
+    def test_creator5_return_to_the_right_edge_keeps_clear_of_the_docks(self):
+        for tool, start in enumerate(self.PICKED_UP):
+            for saved in ((255., 20.), (265., 20.), (255., 240.)):
+                with self.subTest(tool=tool, saved=saved):
+                    self._creator5_return(start, saved)
+
+    def test_creator5_return_over_the_print_stays_one_straight_move(self):
+        for tool, start in enumerate(self.PICKED_UP):
+            for saved in ((10., 10.), (128., 128.), (250., 240.)):
+                with self.subTest(tool=tool, saved=saved):
+                    self.assertEqual(
+                        len(self._creator5_return(start, saved)), 1)
+
+    def test_creator5_return_without_a_swap_stays_put(self):
+        # The tool was already mounted: no trip out of the purge spot and back
+        self.assertEqual(
+            len(self._creator5_return(self.PURGE_SPOT, (276.3, 254.67))), 1)
 
 
 if __name__ == '__main__':
