@@ -292,6 +292,9 @@ class afcACE(afcUnit):
     # A load feeds from the slot until the head's switch triggers, so a lane
     # whose spool is only in the slot (ejected, never staged) can still load
     loads_from_slot = True
+    # That load leaves un-purged filament in the nozzle, so a finished load
+    # sets need_purge (AFC._mark_new_filament) unless poop purged it already
+    marks_new_filament = True
     _LOGO_TITLE = "ACE PRO"   # AFC_ACE2 overrides this for the Pro 2 prep logo
     _CONNECT_MAX_RETRIES = 5
     _CONNECT_RETRY_DELAYS = [2.0, 3.0, 5.0, 8.0, 10.0]

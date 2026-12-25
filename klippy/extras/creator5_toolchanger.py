@@ -1979,6 +1979,20 @@ class Creator5Toolchanger:
         extruder = self._afc_extruder(physical_name, afc)
         return afc.lanes.get(extruder.name) if extruder is not None else None
 
+    def _need_purge_lane(self, afc, physical_name):
+        # The lane that holds this tool's new-filament mark. A standalone lane
+        # is named after the AFC_extruder section (_afc_lane finds it), but a
+        # unit's lanes have their own names (lane1..4 on an ACE), so fall back
+        # to whichever lane the extruder reports as loaded. Only for the
+        # need_purge mark: _afc_lane stays as it is for its other callers,
+        # which must keep the standalone-only meaning.
+        lane = self._afc_lane(afc, physical_name)
+        if lane is not None:
+            return lane
+        extruder = self._afc_extruder(physical_name, afc)
+        loaded = getattr(extruder, 'lane_loaded', None)
+        return afc.lanes.get(loaded) if loaded else None
+
     def _poll_switches(self, gcmd, names, timeout_ms):
         # Poll instead of a single read: the switches can settle after the
         # move ends. Returns the last states and how many polls it waited
@@ -3431,7 +3445,7 @@ class Creator5Toolchanger:
         if afc is None:
             return
         name = 'extruder' if tool == 0 else 'extruder%d' % tool
-        lane = self._afc_lane(afc, name)
+        lane = self._need_purge_lane(afc, name)
         if lane is None or not lane.need_purge:
             return
         lane.need_purge = False
@@ -3895,7 +3909,7 @@ class Creator5Toolchanger:
             lane = None
             if afc is not None:
                 name = 'extruder' if tool == 0 else 'extruder%d' % tool
-                lane = self._afc_lane(afc, name)
+                lane = self._need_purge_lane(afc, name)
             flags.append(bool(getattr(lane, 'need_purge', False)))
         return flags
 

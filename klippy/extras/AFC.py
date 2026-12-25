@@ -1825,6 +1825,25 @@ class afc:
         # Always clear since some people could have poop turned off
         cur_lane.need_purge = False
 
+    def _mark_new_filament(self, cur_lane: AFCLane):
+        """Mark a finished load as filament that has never been purged.
+
+        Units that feed from a slot (the ACE) load filament the nozzle has
+        never pushed through, but with `poop` off nothing purges it, so the
+        first print extrudes the previous colour. Setting `need_purge` lets the
+        print start macros purge it once and then clear the mark
+        (C5_CLEAR_NEED_PURGE). With `poop` on the load purged it already, so
+        there is nothing to mark.
+
+        :param cur_lane: Lane that was just loaded into the toolhead
+        """
+        if self.poop:
+            return
+        if not getattr(cur_lane.unit_obj, 'marks_new_filament', False):
+            return
+        cur_lane.need_purge = True
+        self.save_vars()
+
     cmd_TOOL_LOAD_help = "Load lane into tool"
     def cmd_TOOL_LOAD(self, gcmd):
         """
@@ -1937,6 +1956,11 @@ class afc:
                     self.afc_stats.increase_unload_error_count(self)
                 return False
 
+        # Set once the load below has actually moved filament into the toolhead,
+        # so the new-filament mark can be set after the purge branch at the end
+        # (that branch clears the mark, so marking any earlier would lose it).
+        fresh_load = False
+
         if cur_lane.name != self.current:
             # Lookup extruder and hub objects associated with the lane.
             cur_hub = cur_lane.hub_obj
@@ -1986,6 +2010,7 @@ class afc:
                     cur_lane.unit_obj.lane_tool_loaded( cur_lane, gcmd=gcmd )
                     self.save_vars()
                     self.current_state = State.IDLE
+                    fresh_load = not load_to_gears
                     if not load_to_gears:
                         cur_lane.get_td1_data_load()
                         load_time = self.afcDeltaTime.log_major_delta(
@@ -2054,6 +2079,9 @@ class afc:
             finally:
                 self.restore_toolhead_temp(temp_state)
                 self.save_vars()
+
+        if fresh_load:
+            self._mark_new_filament(cur_lane)
 
         return True
 

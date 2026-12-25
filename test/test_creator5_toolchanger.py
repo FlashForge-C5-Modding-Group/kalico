@@ -273,6 +273,59 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._afc = None
         self.assertEqual(self.board.get_status()['need_purge'], [False] * 4)
 
+    def _ace_need_purge_fixture(self, loaded=None):
+        # A unit (ACE) names its own lanes, so no lane is named after the
+        # AFC_extruder section. The mark then lives on whichever lane the
+        # extruder reports as loaded.
+        loaded = {1: 'lane2'} if loaded is None else loaded
+        afc = types.SimpleNamespace(
+            tools={}, lanes={}, current=None, error=mock.Mock(),
+            save_vars=mock.Mock())
+        for tool in range(4):
+            physical = 'extruder' if tool == 0 else 'extruder%d' % tool
+            afc.tools[physical] = types.SimpleNamespace(
+                name='extruder%d' % tool, creator5_tool_index=tool,
+                tool_start_state=True, lane_loaded=loaded.get(tool))
+        for slot in range(1, 5):
+            name = 'lane%d' % slot
+            afc.lanes[name] = types.SimpleNamespace(name=name,
+                                                    need_purge=True)
+        self.board.printer.lookup_object.side_effect = (
+            lambda name, default=None: afc if name == 'AFC' else default)
+        self.board._run = mock.Mock()
+        self.board._move = mock.Mock()
+        return afc
+
+    def test_status_reports_need_purge_for_a_unit_fed_head(self):
+        self.board.attached_tool_from_pins = lambda: None
+        afc = self._ace_need_purge_fixture()
+        self.board._afc = afc
+        self.assertEqual(self.board.get_status()['need_purge'],
+                         [False, True, False, False])
+        # the mark follows the lane, not the tool
+        afc.lanes['lane2'].need_purge = False
+        self.assertEqual(self.board.get_status()['need_purge'], [False] * 4)
+
+    def test_clear_need_purge_clears_a_unit_fed_heads_lane(self):
+        afc = self._ace_need_purge_fixture()
+        self.board.cmd_clear_need_purge(GCmd(T=1))
+        self.assertEqual({lane.name: lane.need_purge
+                          for lane in afc.lanes.values()},
+                         {'lane1': True, 'lane2': False,
+                          'lane3': True, 'lane4': True})
+        afc.save_vars.assert_called_once_with()
+        self.board._run.assert_not_called()
+        self.board._move.assert_not_called()
+
+    def test_need_purge_ignores_a_unit_fed_head_with_nothing_loaded(self):
+        self.board.attached_tool_from_pins = lambda: None
+        afc = self._ace_need_purge_fixture(loaded={})
+        self.board._afc = afc
+        self.assertEqual(self.board.get_status()['need_purge'], [False] * 4)
+        self.board.cmd_clear_need_purge(GCmd(T=1))
+        self.assertTrue(all(lane.need_purge for lane in afc.lanes.values()))
+        afc.save_vars.assert_not_called()
+
     def test_clear_need_purge_skips_the_save_when_already_clear(self):
         afc = self._need_purge_fixture()
         afc.lanes['extruder2'].need_purge = False

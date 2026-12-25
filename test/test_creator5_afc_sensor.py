@@ -455,6 +455,119 @@ class Creator5AfcSensorTest(unittest.TestCase):
         callback(extruder, 0., False)
         self.assertIs(extruder.tc_lane.need_purge, True)
 
+    def _mark_new_filament(self):
+        return load_method('AFC.py', 'afc', '_mark_new_filament')
+
+    def _unit_fed_lane(self, marks=True):
+        lane = mock.Mock(need_purge=False,
+                         unit_obj=mock.Mock(marks_new_filament=marks))
+        lane.name = 'lane2'
+        return lane
+
+    def test_ace_load_marks_new_filament_and_saves(self):
+        # A unit load feeds filament the nozzle never pushed through, and with
+        # poop off nothing purged it, so print start has to.
+        mark = self._mark_new_filament()
+        afc = mock.Mock(poop=False)
+        lane = self._unit_fed_lane()
+        mark(afc, lane)
+        self.assertIs(lane.need_purge, True)
+        afc.save_vars.assert_called_once_with()
+
+    def test_new_filament_not_marked_when_the_load_already_purged(self):
+        mark = self._mark_new_filament()
+        afc = mock.Mock(poop=True)
+        lane = self._unit_fed_lane()
+        mark(afc, lane)
+        self.assertIs(lane.need_purge, False)
+        afc.save_vars.assert_not_called()
+
+    def test_standalone_unit_load_is_not_marked(self):
+        # Standalone heads are marked by tool_start_callback instead, and a
+        # unit without the attribute must not be guessed at.
+        mark = self._mark_new_filament()
+        for unit in (mock.Mock(marks_new_filament=False),
+                     types.SimpleNamespace()):
+            with self.subTest(unit=unit):
+                afc = mock.Mock(poop=False)
+                lane = self._unit_fed_lane()
+                lane.unit_obj = unit
+                mark(afc, lane)
+                self.assertIs(lane.need_purge, False)
+                afc.save_vars.assert_not_called()
+
+    def _tool_load_fixture(self, lane_name='lane2', current=None,
+                           need_purge=False, load_succeeds=True):
+        """An ACE-style lane ready to load, with a real _mark_new_filament."""
+        lane = self._unit_fed_lane()
+        lane.name = lane_name
+        lane.need_purge = need_purge
+        lane.load_state = True
+        lane.custom_load_cmd = None
+        lane.hub_obj = types.SimpleNamespace(state=False)
+        lane.is_direct_hub = lambda: False
+        lane.lane_load_count = None
+        lane.extruder_obj.name = 'extruder1'
+        lane.extruder_obj.th_extruder_name = 'extruder1'
+        lane.extruder_obj.lane_loaded = None
+        lane.extruder_obj.estats._stats_ready = False
+        afc = mock.Mock(poop=False, current=current, afc_stats=None,
+                        post_load_macro=None, current_state=None,
+                        verify_macro_positions=mock.Mock(return_value=''),
+                        _check_bypass=mock.Mock(return_value=False),
+                        load_sequence=mock.Mock(return_value=load_succeeds))
+        afc.function.get_current_extruder.return_value = 'extruder1'
+        afc.function.in_print.return_value = False
+        # The real helper always clears the mark, whether or not poop ran.
+        def poop_kick_wipe(cur_lane=None, **kwargs):
+            cur_lane.need_purge = False
+        afc.do_poop_kick_wipe.side_effect = poop_kick_wipe
+        afc._mark_new_filament = types.MethodType(
+            self._mark_new_filament(), afc)
+        return afc, lane
+
+    def _tool_load(self):
+        state = types.SimpleNamespace(IDLE='idle', LOADING='loading')
+        return load_method('AFC.py', 'afc', 'TOOL_LOAD',
+                           {'State': state, 'AFCLaneState': AFCLaneState})
+
+    def test_tool_load_marks_new_filament_after_the_purge_branch(self):
+        # do_poop_kick_wipe clears the mark during the load, so a mark set any
+        # earlier than the end of TOOL_LOAD would be lost.
+        afc, lane = self._tool_load_fixture()
+
+        self.assertIs(self._tool_load()(afc, lane, gcmd=mock.Mock()), True)
+
+        self.assertIs(lane.need_purge, True)
+        self.assertEqual(lane.extruder_obj.lane_loaded, 'lane2')
+
+    def test_tool_load_to_gears_does_not_mark_new_filament(self):
+        # Nothing reached the nozzle, so there is nothing to purge yet.
+        afc, lane = self._tool_load_fixture()
+
+        self._tool_load()(afc, lane, load_to_gears=True, gcmd=mock.Mock())
+
+        self.assertIs(lane.need_purge, False)
+
+    def test_tool_load_does_not_remark_the_lane_it_just_purged(self):
+        # Lane already in the toolhead: the main load block is skipped, so the
+        # purge branch clears the mark and nothing sets it again.
+        afc, lane = self._tool_load_fixture(current='lane2', need_purge=True)
+        afc._check_extruder_temp.return_value = True
+
+        self.assertIs(self._tool_load()(afc, lane, gcmd=mock.Mock()), True)
+
+        afc.do_poop_kick_wipe.assert_called_once()
+        self.assertIs(lane.need_purge, False)
+
+    def test_failed_tool_load_does_not_mark_new_filament(self):
+        afc, lane = self._tool_load_fixture(load_succeeds=False)
+
+        self.assertIs(self._tool_load()(afc, lane, gcmd=mock.Mock()), False)
+
+        self.assertIs(lane.need_purge, False)
+        afc.do_poop_kick_wipe.assert_not_called()
+
     def test_on_shuttle_marks_loaded_once_mounted_with_filament_already_present(self):
         on_shuttle = load_method('AFC_extruder.py', 'AFCExtruder',
                                  'on_shuttle', symbols={
