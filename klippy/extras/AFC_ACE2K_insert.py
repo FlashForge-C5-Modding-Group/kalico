@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from extras.AFC_ACE2K_moves import MoveFailed
 from extras.AFC_tag_spoolman import TagSpoolman
@@ -40,7 +40,7 @@ class Inserts:
 
     def check_tag(self, lane: AFCLane) -> None:
         """A tag that wasn't read in time can still come, with any move."""
-        if self.tags.expects(lane) and self._uid(lane):
+        if self.tags.expects(lane) and self._tag(lane)["uid"]:
             self._in_background(self.set_spool, lane)
 
     def _in_background(
@@ -90,14 +90,13 @@ class Inserts:
         """Set the spool from the tag, unless the user has set it."""
         if not self.tags.expects(lane):
             return
-        uid = self._uid(lane)
-        if uid:
-            self.tags.set_spool(lane, uid)
+        if self._tag(lane)["uid"]:
+            self.tags.set_spool(lane, lambda: self._tag(lane))
         else:
             self.logger.info(
                 f"{lane.name}: no tag was read. Set the spool or its material "
                 f"by hand, or run ACE_READ_TAG LANE={lane.index}."
             )
 
-    def _uid(self, lane: AFCLane) -> str | None:
-        return self.moves.slot(lane)["tag"]["uid"]
+    def _tag(self, lane: AFCLane) -> dict[str, Any]:
+        return self.moves.slot(lane)["tag"]

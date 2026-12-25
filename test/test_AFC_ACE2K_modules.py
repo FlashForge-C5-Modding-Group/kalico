@@ -83,6 +83,20 @@ ANSWERS: dict[str, dict[str, Any]] = {
 }
 
 
+def anycubic_tag() -> bytes:
+    """Pages 4 to 39 of the tag, as in ace2k's decoder."""
+    data = bytearray(36 * 4)
+    data[0:4] = b"\x7b\x00\x65\x00"
+    for at, text in ((4, b"AHPLBK-101"), (24, b"AC"), (44, b"PLA+")):
+        data[at : at + len(text)] = text
+    struct.pack_into("<I", data, 64, 0x1A2B3CFF)
+    struct.pack_into("<HH", data, 80, 190, 230)
+    struct.pack_into("<HH", data, 100, 50, 60)
+    struct.pack_into("<H", data, 104, 175)
+    struct.pack_into("<I", data, 108, 1000)
+    return bytes(data)
+
+
 class Command:
     """What Kalico gives out for a command or a query of the MCU."""
 
@@ -122,6 +136,7 @@ class AceMcu:
         )
         self.fake_lanes = self.lanes = self.unit.fake_lanes
         self.unit.tag_read = self._tag_read
+        self.tag_data: bytes | None = None  # of the tags, from page 4
         self.boot()
         printer.register_event_handler("klippy:connect", self._connect)
         self.reactor.register_timer(self._report_lanes, self.reactor.NOW)
@@ -222,7 +237,8 @@ class AceMcu:
         self.report("ace2k_rfid_event", lane=lane, kind=0, session=0)
 
     def _tag_read(self, lane: int, uid: str) -> None:
-        """A tag that none of ace2k's formats knows: its UID is all it has."""
+        """Without data it's a chip of a kind that ace2k doesn't know: its
+        UID is all it has."""
         self.lanes[lane].uid = uid
         self.report(
             "ace2k_rfid_tag",
@@ -230,8 +246,20 @@ class AceMcu:
             session=1,
             uid=bytes.fromhex(uid),
             atqa=0,
-            sak=0x20,
+            sak=0 if self.tag_data else 0x20,
         )
+
+    def on_ace2k_rfid_step(self, lane, session, op, page, reads, key) -> None:
+        """Read four pages at a time."""
+        for first in range(page, page + 4 * reads, 4):
+            self.report(
+                "ace2k_rfid_data",
+                lane=lane,
+                session=session,
+                block=first,
+                status=0,
+                data=self.tag_data[4 * (first - 4) :][:16],
+            )
 
     def on_ace2k_rfid_forget(self, lane: int) -> None:
         self.unit.forget_tag(lane)
@@ -525,6 +553,22 @@ class ModulesTest(base.Ace2kTest):
         self.assertSaid("lane3: no tag was read")
         self.assertIsNone(self.lane(3).spool_id)
         self.assertCounts(pauses=0)
+
+    def test_an_anycubic_spool_that_is_not_linked(self):
+        """ace2k reads its tag page by page, and decodes it."""
+        tags = "[ace2k_tag anycubic]\n"
+        m = self.start(config=base.CONFIG + tags + "".join(base.LANES))
+        self.spoolman.spools = {}
+        m.mcu.tag_data = anycubic_tag()
+        self.put_in()
+        self.run_for(30.0)
+        self.assertSaid(
+            "lane1: taken from its tag: AC, PLA+, #1a2b3c, nozzle 210 C, bed "
+            "55 C. No spool is set: its tag isn't linked"
+        )
+        lane = self.lane()
+        self.assertEqual((lane.material, lane.color), ("PLA+", "#1a2b3c"))
+        self.assertEqual((lane.extruder_temp, lane.bed_temp), (210, 55))
 
     def test_link_lost_with_a_new_spool_on_its_way(self):
         m = self.start()

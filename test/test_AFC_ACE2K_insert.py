@@ -6,6 +6,7 @@ import logging
 import unittest
 
 import test_AFC_ACE2K as base  # first: it finds and prepares Kalico
+from extras.ace2k_tags.base import SpoolRecord
 from extras.AFC_lane import AFCLaneState
 from fake_ace2k import NO_ANSWER, End
 from test_AFC_ACE2K import (
@@ -17,6 +18,24 @@ from test_AFC_ACE2K import (
 )
 
 READ_TAG = "ACE_READ_TAG LANE=1"
+UNKNOWN_TAG = "04CCCCCCCCCCCC"  # Spoolman has no spool for it
+FROM_TAG = "taken from its tag"
+
+
+def record(**values) -> dict:
+    """What ace2k makes of an Anycubic tag."""
+    values = {
+        "brand": "Anycubic",
+        "material": "PLA",
+        "color_rgba": "FF8000FF",
+        "weight_g": 1000,
+        "hotend_min_c": 190,
+        "hotend_max_c": 230,
+        "bed_min_c": 50,
+        "bed_max_c": 60,
+        **values,
+    }
+    return SpoolRecord("anycubic", UNKNOWN_TAG, **values).as_dict()
 
 
 class InsertTest(base.Ace2kTest):
@@ -394,6 +413,259 @@ class TagTest(InsertTest):
         lane = self.lane()
         self.assertEqual((lane.spool_id, lane.prep_state), (None, False))
         self.assertEqual(lane.status, AFCLaneState.NONE)
+
+
+class RecordTest(InsertTest):
+    """What is written on the tag, for a spool that Spoolman can't tell."""
+
+    def put_in_record(self, tag=UNKNOWN_TAG, **values) -> None:
+        self.put_in(tag=tag).record = record(**values)
+
+    def assertFilled(self, *expected) -> None:
+        """Brand, material, colour, and the nozzle's and bed's temperature."""
+        lane = self.lane()
+        self.assertIsNone(lane.spool_id)
+        self.assertEqual(
+            (
+                lane.spool_vendor,
+                lane.material,
+                lane.color,
+                lane.extruder_temp,
+                lane.bed_temp,
+            ),
+            expected or ("Anycubic", "PLA", "#ff8000", 210, 55),
+        )
+
+    def test_a_linked_spool_wins(self):
+        self.start()
+        self.put_in_record(TAG)
+        self.run_for(30.0)
+        self.assertSpool(7)
+        self.assertEqual(self.lane().material, "PETG")
+        self.assertSaid(FROM_TAG, 0)
+
+    def test_no_spool_from_spoolman(self):
+        def no_spoolman() -> None:
+            self.m.afc.spoolman = None
+
+        def down() -> None:
+            self.spoolman.up = False
+
+        def old() -> None:
+            self.spoolman.answer = {"error": {"status_code": 404}}
+
+        for text, prepare in (
+            ("isn't linked", lambda: None),
+            ("doesn't answer", down),
+            ("needs version 0.27", old),
+            ("", no_spoolman),
+        ):
+            with self.subTest(text):
+                m = self.start()
+                prepare()
+                self.put_in_record()
+                self.run_for(30.0)
+                self.assertWaits()
+                self.assertFilled()
+                self.assertSaid(
+                    "lane1: taken from its tag: Anycubic, PLA, #ff8000, "
+                    "nozzle 210 C, bed 55 C."
+                )
+                self.assertSaid(text or FROM_TAG)
+                self.assertSaid("by hand", 0)
+                self.assertSaid("found no Spoolman", 0)
+                self.assertLessEqual(len(self.spoolman.asked), 1)
+                sent = m.afc.moonraker.send_lane_data.call_args[0][0]["value"]
+                self.assertEqual(sent["material"], "PLA")
+                self.assertEqual(sent["nozzle_temp"], 210)
+                self.assertEqual(m.saved()["lane1"]["material"], "PLA")
+
+    def test_set_by_hand_while_spoolman_is_asked(self):
+        for command, field, value in (
+            ("SET_MATERIAL LANE=lane1 MATERIAL=ABS", "material", "ABS"),
+            ("SET_COLOR LANE=lane1 COLOR=123456", "color", "#123456"),
+            (
+                "AFC_SET_SPOOL_TEMP LANE=lane1 EXTRUDER_TEMP=260 BED_TEMP=90",
+                "extruder_temp",
+                260,
+            ),
+        ):
+            with self.subTest(field):
+                self.start()
+                self.spoolman.answer_s = 12.0
+                self.put_in_record()
+                self.run_for(20.6)
+                self.assertEqual(len(self.spoolman.asked), 1)
+                self.do(command, 30.0)
+                self.assertEqual(getattr(self.lane(), field), value)
+                self.assertEqual(self.lane().spool_vendor, "")
+                self.assertSaid(FROM_TAG, 0)
+
+    def test_names_set_by_hand_stay(self):
+        """AFC doesn't count those."""
+        self.start()
+        self.put_in_record()
+        self.run_for(3.0)
+        self.do(
+            "SET_FILAMENT_INFO LANE=lane1 VENDOR=Mine NAME=Best FILAMENT_ID=X1",
+            30.0,
+        )
+        self.assertFilled("Mine", "PLA", "#ff8000", 210, 55)
+        lane = self.lane()
+        self.assertEqual((lane.filament_name, lane.filament_id), ("Best", "X1"))
+        self.assertSaid("taken from its tag: PLA, #ff8000")
+
+    def test_another_tag_read(self):
+        """Nothing stays of the spool before, also if the new tag says less."""
+        less = dict.fromkeys(("brand", "color_rgba", "hotend_max_c"))
+        less["bed_min_c"] = less["bed_max_c"] = 0
+        for values, expected in (
+            ({}, ()),
+            (less, ("", "PLA", "#000000", None, None)),
+            ({"material": None}, ("Anycubic", "", "#ff8000", 210, 55)),
+        ):
+            with self.subTest(values):
+                m = self.start()
+                old = {"hotend_min_c": 250, "hotend_max_c": 250}
+                old |= {"bed_min_c": 100, "bed_max_c": 100}
+                self.put_in_record(brand="X", material="ABS", **old)
+                self.run_for(30.0)
+                self.assertFilled("X", "ABS", "#ff8000", 250, 100)
+                lane = self.lane()
+                lane.filament_name, lane.filament_id = "Old", "X1"
+                lane.multi_color, lane.color_mode = ["1", "2"], "coaxial"
+                self.fake.tag, self.fake.record = OTHER_TAG, record(**values)
+                self.spoolman.spools = {}
+                with patch(
+                    m.afc.spool, "set_snapmaker_filament_params"
+                ) as screen:
+                    self.do(READ_TAG)
+                self.assertFilled(*expected)
+                self.assertEqual(
+                    (lane.filament_name, lane.filament_id), ("", "")
+                )
+                self.assertEqual((lane.multi_color, lane.color_mode), ([], ""))
+                screen.assert_called_once_with(lane)
+
+    def test_taken_out_while_spoolman_is_asked(self):
+        for unit, material, color in (
+            ("", "", ""),
+            ("remember_spool: True", None, "#000000"),
+        ):
+            with self.subTest(unit):
+                self.start(unit=unit)
+                self.spoolman.answer_s = 10.0
+                self.put_in_record()
+                self.run_for(18.0)
+                self.assertEqual(len(self.spoolman.asked), 1)
+                self.fake.spool_out()
+                self.m.set_switch(0, False)
+                self.run_for(40.0)
+                self.assertFilled("", material, color, None, None)
+                self.assertSaid(FROM_TAG, 0)
+
+    def test_the_ace_loses_the_tag_for_a_moment(self):
+        """While Spoolman is asked. The spool is set once the tag is back."""
+        self.start()
+        self.spoolman.answer_s = 10.0
+        fake = self.put_in()
+        self.run_for(18.0)
+        self.assertEqual(len(self.spoolman.asked), 1)
+        fake.uid = None
+        self.run_for(20.0)
+        self.assertIsNone(self.lane().spool_id)
+        self.assertEqual(len(self.spoolman.asked), 1)
+        fake.uid = TAG
+        self.run_for(40.0)
+        self.assertSpool(7)
+
+    def test_another_spool_while_spoolman_is_asked(self):
+        self.start(unit="remember_spool: True")
+        self.spoolman.answer_s = 10.0
+        self.put_in_record()
+        self.run_for(18.0)
+        self.assertEqual(len(self.spoolman.asked), 1)
+        self.fake.spool_out()
+        self.m.set_switch(0, False)
+        self.run_for(2.0)
+        self.put_in()
+        self.run_for(60.0)
+        self.assertSpool(7)
+
+    def test_partial_or_wrong(self):
+        no_temps = dict.fromkeys(
+            ("hotend_min_c", "hotend_max_c", "bed_min_c", "bed_max_c"), 0
+        )
+        for values, expected in (
+            (no_temps, ("Anycubic", "PLA", "#ff8000", None, None)),
+            (
+                {"color_rgba": None, "hotend_min_c": None},
+                ("Anycubic", "PLA", "#000000", 230, 55),
+            ),
+            (
+                {"color_rgba": "0ZZZZZFF", "brand": None},
+                ("", "PLA", "#000000", 210, 55),
+            ),
+            (
+                {"hotend_min_c": 850, "hotend_max_c": 500, "bed_max_c": 900},
+                ("Anycubic", "PLA", "#ff8000", None, None),
+            ),
+            (
+                {"hotend_min_c": 300, "hotend_max_c": 200, "bed_min_c": 70},
+                ("Anycubic", "PLA", "#ff8000", None, None),
+            ),
+            (
+                {"hotend_min_c": 100, "hotend_max_c": 140},
+                ("Anycubic", "PLA", "#ff8000", None, 55),
+            ),
+            (
+                {"brand": " Any\ncubic\x00", "material": "PLA\r\n"},
+                ("Anycubic", "PLA", "#ff8000", 210, 55),
+            ),
+            (
+                {"color_rgba": "000000FF"},
+                ("Anycubic", "PLA", "#000000", 210, 55),
+            ),
+        ):
+            with self.subTest(values):
+                self.start()
+                self.put_in_record(**values)
+                self.run_for(30.0)
+                self.assertWaits()
+                self.assertFilled(*expected)
+                self.assertSaid(FROM_TAG)
+                self.assertSaid("None", 0)
+
+    def test_without_a_material(self):
+        """As a Creality tag, if ace2k has no table of its materials."""
+        self.start()
+        self.put_in_record(material=None)
+        self.run_for(30.0)
+        self.assertFilled("Anycubic", "", "#ff8000", 210, 55)
+        self.assertSaid("Set the material by hand")
+
+    def test_nothing_to_use(self):
+        for material in (None, "\x01\n "):
+            with self.subTest(material):
+                self.start()
+                self.put_in_record(material=material, color_rgba=None)
+                self.run_for(30.0)
+                self.assertNoSpool()
+                self.assertSaid("Set the spool or its material by hand")
+                self.assertSaid(FROM_TAG, 0)
+                self.assertEqual(len(self.spoolman.asked), 1)
+
+    def test_read_again_keeps_the_spool(self):
+        """Spoolman may only be away for a moment."""
+        self.start()
+        self.put_in_record(TAG)
+        self.run_for(30.0)
+        self.spoolman.up = False
+        self.do(READ_TAG)
+        lane = self.lane()
+        self.assertEqual((lane.spool_id, lane.material), (7, "PETG"))
+        self.assertSaid("doesn't answer")
+        self.assertSaid(FROM_TAG, 0)
 
 
 class TroubleTest(InsertTest):
