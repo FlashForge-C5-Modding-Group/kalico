@@ -93,18 +93,22 @@ class MCLIB:
                 raise config.error("vfa_%d: amplitudes over %.2f A"
                                    % (k, RIPPLE_MAX_AMP))
             self.ripple[k] = points
-        # Old tables and no new ones: the motor runs on stock damping until
-        # it is calibrated again. Shown in Fluidd/Mainsail (and the
-        # OpenCreator dialog reads vfa_recalibrate) until then.
-        self.vfa_recalibrate = bool(stale) and not self.ripple
+        # An X/Y motor without tables has only the stock damping, which
+        # wasn't fitted to this mainboard firmware. Shown in Fluidd/Mainsail
+        # (and the OpenCreator dialog reads vfa_recalibrate) until it is
+        # calibrated.
+        self.vfa_recalibrate = (self.name in ('stepper_x', 'stepper_y')
+                                and not self.ripple)
         if self.vfa_recalibrate:
+            old = ""
+            if stale:
+                old = (" Its old tables (ripple_%s) don't work with this"
+                       " mainboard firmware and are ignored."
+                       % (", ripple_".join(str(k) for k in stale),))
             self.printer.lookup_object('configfile').runtime_warning(
-                "%s: VFA correction must be calibrated again. Its old tables"
-                " (ripple_%s) don't work with this mainboard firmware and are"
-                " ignored. Run VFA Motors (VFA_MOTORS), or"
-                " MCLIB_RIPPLE_CALIBRATE STEPPER=%s, then SAVE_CONFIG."
-                % (self.name, ", ripple_".join(str(k) for k in stale),
-                   self.name))
+                "%s: VFA correction must be calibrated.%s Run VFA Motors"
+                " (VFA_MOTORS), or MCLIB_RIPPLE_CALIBRATE STEPPER=%s, then"
+                " SAVE_CONFIG." % (self.name, old, self.name))
         # Current command to current delay the correction runs ahead of (s)
         self.vfa_delay = config.getfloat('vfa_delay', VFA_DEFAULT_DELAY_US,
                                          minval=0., maxval=VFA_MAX_DELAY_US

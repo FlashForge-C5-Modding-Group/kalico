@@ -56,5 +56,61 @@ class MCLibHostTest(unittest.TestCase):
             "mclib_set_resonance_damp oid=7 tdx=2 amp=20 phase1=3100 phase2=3200")
 
 
+class FakeConfig:
+    error = ValueError
+
+    def __init__(self, printer, stepper="stepper_x", **values):
+        self.printer = printer
+        self.stepper = stepper
+        self.values = dict(motor_rs=1., motor_ls=.001, motor_km=.01,
+                           bus_voltage=24., microsteps=16, **values)
+
+    def get_printer(self):
+        return self.printer
+
+    def get_name(self):
+        return "mclib " + self.stepper
+
+    def has_section(self, name):
+        return True
+
+    def getsection(self, name):
+        return self
+
+    def get(self, name, default=None, **kwargs):
+        return self.values.get(name, default)
+
+    getfloat = getint = getboolean = getfloatlist = get
+
+    def getchoice(self, name, choices, default=None):
+        return choices[self.values.get(name, default)]
+
+
+class RecalibrateWarningTest(unittest.TestCase):
+    TABLE = (30., .01, 0., .01, 0.)
+
+    def recalibrate(self, **values):
+        printer = mock.MagicMock()
+        motor = mclib.MCLIB(FakeConfig(printer, **values))
+        warned = printer.lookup_object.return_value.runtime_warning.called
+        self.assertEqual(warned, motor.get_status(0.)["vfa_recalibrate"])
+        return warned
+
+    def test_only_old_tables_warn(self):
+        self.assertTrue(self.recalibrate(ripple_2="1, 2"))
+
+    def test_never_calibrated_or_only_stock_damping_warns(self):
+        self.assertTrue(self.recalibrate())
+        self.assertTrue(self.recalibrate(stepper="stepper_y", td2_amp=.02))
+
+    def test_motors_without_a_correction_do_not_warn(self):
+        self.assertFalse(self.recalibrate(stepper="stepper_z"))
+        self.assertFalse(self.recalibrate(stepper="extruder"))
+
+    def test_new_tables_end_it(self):
+        self.assertFalse(self.recalibrate(ripple_2="1, 2", vfa_2=self.TABLE,
+                                          vfa_delay=75.))
+
+
 if __name__ == "__main__":
     unittest.main()

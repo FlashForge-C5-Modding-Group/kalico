@@ -92,8 +92,8 @@ inside every calibrated point, which is why a point only held at its own speed a
 past their ends. Now a table's end values hold past either end, so corrections measured up to 150 mm/s
 keep working at travel speeds. Fast mode (above about 540 mm/s motor speed) has no correction.
 
-Tables saved as `ripple_<k>` were fitted with the lag inside; they're ignored, so calibrate again. While a motor
-has only old tables, `[mclib]` adds a Klipper warning (listed in Fluidd and Mainsail) and reports
+Tables saved as `ripple_<k>` were fitted with the lag inside; they're ignored, so calibrate again. While the X or
+Y motor has no `vfa_<k>` table (only old ones, or never calibrated), `[mclib]` adds a Klipper warning (listed in Fluidd and Mainsail) and reports
 `vfa_recalibrate: True` in its status; OpenCreator shows a red error and a dialog at every start from that.
 
 ## Calibrating
@@ -124,7 +124,8 @@ Then the delay: a delay the mainboard doesn't run ahead of turns harmonic `k`'s 
 shows as the corrections rotating with speed. The delay (0 to 400 us) that makes each harmonic's corrections
 agree best across speeds is taken when it tightens them by at least 20%, and the points are turned to match.
 Last, the new tables and delay are measured against the ones they replace at the same speeds, and the new set
-is kept only if it leaves at least 10% less vibration. Otherwise the previous set stays, nothing is saved, and the
+is kept only if it leaves at least 10% less vibration. Without saved tables there is only the stock damping, which
+never wins: the new tables are saved, with no correction where that measured best. Otherwise the previous set stays, nothing is saved, and the
 command says so with a `!!` line without stopping a macro it runs in. `SAVE=1` (default) stores `vfa_delay` and
 the tables for `SAVE_CONFIG`.
 
