@@ -122,7 +122,7 @@ def reading_noise(sets):
     return {key: math.sqrt(sum(v) / len(v)) for key, v in pairs.items()}
 
 
-def choose_tables(ks, old, new, off, same_delay, noise=None):
+def choose_tables(ks, old, new, off, same_delay, noise=None, saved=None):
     """Per harmonic ('old' or 'new', directions to turn off), from readings
     {(k, direction): [first, second]} taken old, new, off, off, new, old
     (missing = not measured) and noise {(k, direction): noise of one
@@ -130,8 +130,12 @@ def choose_tables(ks, old, new, off, same_delay, noise=None):
     frequencies in the same captures, so each is judged alone and a harmful
     one can't ride along with the rest; a direction whose correction leaves
     more than none is turned off. Old tables only fit their own delay: when
-    the delay changed, old or new is chosen for the whole set first."""
+    the delay changed, old or new is chosen for the whole set first. Only
+    harmonics in saved (default all) have an old table; the others ran on
+    the stock damping, which was never fitted to this motor with this
+    firmware, so it never wins over a new table."""
     noise = noise or {}
+    saved = set(ks if saved is None else saved)
 
     def total(r, keys):
         return [sum(r[key][i] for key in keys) for i in (0, 1)]
@@ -139,16 +143,18 @@ def choose_tables(ks, old, new, off, same_delay, noise=None):
     def sigma(keys):
         return math.sqrt(sum(noise.get(key, 0.) ** 2 for key in keys))
     pick = None
-    both = [key for key in new if key in old]
-    if not same_delay and both:
+    both = [key for key in new if key in old and key[0] in saved]
+    if not saved:
+        pick = 'new'
+    elif not same_delay and both:
         pick = ('new' if keep_new(total(old, both), total(new, both),
                                   sigma(both)) else 'old')
     out = {}
     for k in ks:
         keys = [(k, d) for d in (0, 1) if (k, d) in old and (k, d) in new]
-        base = pick or ('new' if keys and keep_new(total(old, keys),
-                                                   total(new, keys),
-                                                   sigma(keys))
+        base = pick or ('new' if k not in saved
+                        or keys and keep_new(total(old, keys),
+                                             total(new, keys), sigma(keys))
                         else 'old')
         kept = new if base == 'new' else old
         offs = {d for d in (0, 1) if (k, d) in kept and (k, d) in off
@@ -858,7 +864,8 @@ class MCLibRipple:
                 noise = reading_noise(seen.values())
                 same_delay = abs(delay - previous_delay) < .5e-6
                 choice = choose_tables(ks, seen['old'], seen['new'],
-                                       seen['off'], same_delay, noise)
+                                       seen['off'], same_delay, noise,
+                                       [k for k in ks if previous.get(k)])
                 final = {k: without((tables if choice[k][0] == 'new'
                                      else previous).get(k, []), choice[k][1])
                          for k in ks}

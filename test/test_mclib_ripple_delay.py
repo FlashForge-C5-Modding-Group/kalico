@@ -109,6 +109,53 @@ class SamplesOkTest(unittest.TestCase):
         self.assertFalse(ripple.samples_ok(self.T[400:1440], .1, .9))
 
 
+class CalibrateSavesTest(unittest.TestCase):
+    TABLES = {2: [(30., .01, 0., .01, 0.)]}
+
+    def calibrate(self, previous, tables, off):
+        """What is in place leaves 1 nm, the new tables 2 nm."""
+        cal = ripple.MCLibRipple.__new__(ripple.MCLibRipple)
+        cal.passes, cal.fit, cal.sweep = 2, 'SPEEDS', (10., 150., 10.)
+        motor = mock.Mock()
+        motor.get_ripple.return_value = previous
+        motor.get_vfa_delay.return_value = 75e-6
+        cal._motor = lambda gcmd: ("stepper_x", motor)
+        cal._harmonics = lambda gcmd, default: [2]
+        cal._check_homed = lambda gcmd: None
+        cal._with_fans = lambda run: run()
+        cal._calibrate = lambda *args: (tables, 75e-6, [30.])
+
+        def vibration(name, mclib, ks, speeds, t, delay):
+            size = 1e-6 if t is previous else 2e-6 if t is tables else off
+            return {(2, d): size for d in (0, 1)}
+        cal._harmonic_vibration = vibration
+        gcmd = mock.Mock()
+        gcmd.get.side_effect = lambda name, default=None: (
+            "30" if name == 'SPEEDS' else default)
+        gcmd.get_int.side_effect = lambda name, default=None, **kw: default
+        cal.cmd_CALIBRATE(gcmd)
+        return motor
+
+    def test_the_first_calibration_always_saves(self):
+        # though the stock damping left less, and is never fitted
+        motor = self.calibrate({}, self.TABLES, 3e-6)
+        motor.set_ripple_table.assert_called_once_with(2, self.TABLES[2])
+        motor.save_vfa.assert_called_once_with([2])
+
+    def test_harmful_tables_are_saved_as_no_correction(self):
+        motor = self.calibrate({}, self.TABLES, .5e-6)
+        motor.set_ripple_table.assert_called_once_with(
+            2, [(10000., 0., 0., 0., 0.)])
+        motor.save_vfa.assert_called_once_with([2])
+
+    def test_a_better_saved_table_stays(self):
+        self.assertFalse(self.calibrate(
+            {2: [(30., .02, 0., .02, 0.)]}, self.TABLES, 3e-6).save_vfa.called)
+
+    def test_a_failed_measurement_saves_nothing(self):
+        self.assertFalse(self.calibrate({}, {}, 3e-6).save_vfa.called)
+
+
 class PoolTest(unittest.TestCase):
     def test_agreeing_speeds_pool_weighted_by_certainty(self):
         c = .02 * cmath.exp(.5j)
