@@ -466,7 +466,7 @@ class PrinterHoming:
             raise
 
     def probing_move(self, mcu_probe, pos, speed, gcmd, check_movement=True,
-                     rase=None, safe_mode=False):
+                     rase=None):
         if rase is not None:
             check_movement = rase
         endstops = [(mcu_probe, "probe")]
@@ -480,8 +480,6 @@ class PrinterHoming:
                 raise self.printer.command_error(
                     "Probing failed due to printer shutdown"
                 )
-            if safe_mode:
-                return [9999.0, 0.0, 0.0]
             raise
         if hmove.check_no_movement() is not None:
             if check_movement:

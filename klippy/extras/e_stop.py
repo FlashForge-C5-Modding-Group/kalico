@@ -91,8 +91,7 @@ class EStopEndstopWrapper:
         phoming = self.printer.lookup_object('homing')
         # Keep the vendor-compatible no-movement sentinel path.  This fork's
         # probing_move() maps rase=False to check_movement=False.
-        epos = phoming.probing_move(self, pos, speed, gcmd, rase=False,
-                                    safe_mode=False)
+        epos = phoming.probing_move(self, pos, speed, gcmd, rase=False)
         return epos
     def get_position_endstop(self):
         return self.position_endstop

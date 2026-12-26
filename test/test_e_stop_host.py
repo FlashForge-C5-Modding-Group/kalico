@@ -27,7 +27,7 @@ class EStopHostTest(unittest.TestCase):
 
         self.assertEqual(result, [9999., 0., 0.])
         homing.probing_move.assert_called_once_with(
-            probe, pos, 5., gcmd, rase=False, safe_mode=False)
+            probe, pos, 5., gcmd, rase=False)
 
 
 if __name__ == '__main__':
