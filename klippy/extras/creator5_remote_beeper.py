@@ -11,16 +11,23 @@
 #   itself, not the network, means it still works with no Wi-Fi/LAN on
 #   the printer.
 # Which path is used is auto-detected once at startup by checking
-# whether cmd_pwm is on this host's PATH, so the same [section] works
-# for both installs; `serial`/`baud` only matter for the tunneled case.
+# whether cmd_pwm is on this host's PATH (then creator5_beeper.py does the
+# work), so the same [section] works for both installs; the other options
+# only matter for the tunneled case.
 # Copyright (C) 2026
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import http.client
+import json
 import os
 import select
 import shutil
 import socket
-import subprocess
 import termios
+
+from . import creator5_beeper
+
+RETRY_TIME = 30.    # s without optional beeps after the bridge didn't answer
+LINK_PORT = 7135    # OpenCreator's link with the printer (oc-plugin link)
 
 
 class BeeperPortMissing(Exception):
@@ -33,91 +40,33 @@ class BeeperPortMissing(Exception):
     pass
 
 
+class BeeperUnreachable(Exception):
+    # The printer's side didn't answer, as opposed to answering with an error
+    pass
+
+
 class Creator5RemoteBeeper:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object('gcode')
-        self.command = config.get('command', 'cmd_pwm')
-        self.channel = config.get('channel', 'pc12')
         self.serial = config.get('serial', '/dev/ttyGS4')
         self.baud = config.getint('baud', 115200)
         self.timeout = config.getfloat('timeout', 4., above=0.)
-        # Wi-Fi/LAN fallback for boards pinned to 4 tunnel ports (no
-        # ttyGS4 -- see BeeperPortMissing/pi/c5-tunnel-gadget.sh): the
-        # printer's own IP/hostname reachable over the network, running
-        # the tunnel bridge's beep network listener (BEEP_NET_PORT in
-        # printer-socat/c5_socat.py or printer/c5_bridge.py). Leave unset
-        # to keep the old behavior of silently disabling the beeper when
-        # the serial port isn't present.
+        # When the serial port is missing (boards pinned to 4 tunnel ports
+        # -- see BeeperPortMissing/pi/c5-tunnel-gadget.sh) or doesn't
+        # answer, beeps go over the network: through OpenCreator's link if
+        # the SBC and the printer are linked, or straight to the tunnel
+        # bridge's beep listener (BEEP_NET_PORT in printer-socat/
+        # c5_socat.py or printer/c5_bridge.py) if its address is set here.
         self.network_host = config.get('network_host', None)
         self.network_port = config.getint('network_port', 8411)
-        self.local_command = shutil.which(self.command)
         self.reactor = self.printer.get_reactor()
-        self._pwm_configured = False
-        self._remote_port_missing = False
+        self._told_missing = False
+        self._down_until = 0.
         aio = self.printer.load_object(config, 'aio_executor')
         self.executor = aio.allocate_executor('creator5_remote_beeper')
         self.gcode.register_command('C5_BUZZER', self.cmd_C5_BUZZER,
                                     desc='Sound the Creator 5 host PWM buzzer')
-
-    # ---- local path: Klipper running on the printer's own SoC ----
-
-    def _run_local(self, *args, tolerate_already_working=False):
-        try:
-            result = subprocess.run([self.local_command] + list(args),
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    check=False, timeout=3)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise self.printer.command_error(
-                'Creator 5 buzzer command failed: %s' % (exc,))
-        if result.returncode:
-            detail = result.stderr.decode('utf-8', 'replace').strip()
-            # The kernel PWM driver rejects config/set_level/set_prescale
-            # with this exact error once the channel is already in its
-            # "working" state, including across a Klipper restart since
-            # that state lives in the kernel, not here, and
-            # disable_channels does not release it. Tolerate it on those
-            # three calls: it means the one-time setup already happened.
-            if (tolerate_already_working
-                    and 'operation not permitted' in detail.lower()):
-                return
-            raise self.printer.command_error(
-                'Creator 5 buzzer command failed (%d): %s'
-                % (result.returncode, detail))
-
-    def _play_tone_local(self, duration_ms, frequency, level):
-        period = max(2, int(round(50000000. / frequency)))
-        high = period * level // 200
-        # set_level/set_prescale are only ever called here with fixed
-        # constants (100, 6), never derived from this tone's own
-        # parameters, so they are one-time setup alongside config.
-        # Call them at most once per process lifetime, not on every
-        # beep: real hardware testing showed the kernel soc_pwm driver
-        # can get a cmd_pwm process stuck forever in kernel D state
-        # waiting on its internal mutex if config is called repeatedly
-        # (even just to hit its expected "already configured" error) --
-        # a genuine kernel deadlock only a reboot clears.
-        if not self._pwm_configured:
-            self._run_local('config', self.channel, 'freq=50000000',
-                            'max_level=300', 'active_level=1',
-                            'accuracy_priority=freq', tolerate_already_working=True)
-            self._run_local('set_level', self.channel, '100',
-                            tolerate_already_working=True)
-            self._run_local('set_prescale', self.channel, '6',
-                            tolerate_already_working=True)
-            self._pwm_configured = True
-        try:
-            self._run_local('set_wc', self.channel, str(period), str(high))
-            self._run_local('enable_channels', self.channel)
-            self.reactor.pause(self.reactor.monotonic() + duration_ms / 1000.)
-        finally:
-            try:
-                self._run_local('set_wc', self.channel, '1', '0')
-            finally:
-                self._run_local('disable_channels', self.channel)
-
-    # ---- remote path: Klipper running on an SBC over the tunnel ----
 
     def _open_serial(self):
         try:
@@ -126,8 +75,8 @@ class Creator5RemoteBeeper:
             raise BeeperPortMissing(
                 'tunnel serial %s not present' % (self.serial,))
         except OSError as exc:
-            raise self.printer.command_error(
-                'Creator 5 buzzer: cannot open tunnel serial %s: %s'
+            raise BeeperUnreachable(
+                'cannot open tunnel serial %s: %s'
                 % (self.serial, exc))
         try:
             speed = getattr(termios, 'B%d' % self.baud)
@@ -166,17 +115,17 @@ class Creator5RemoteBeeper:
                 ready = select.select([], [fd], [],
                                       max(0., deadline - self.reactor.monotonic()))
                 if not ready[1]:
-                    raise self.printer.command_error(
-                        'Creator 5 buzzer bridge write timed out')
+                    raise BeeperUnreachable('bridge write timed out')
                 n = os.write(fd, view)
                 view = view[n:]
             data = b""
-            deadline = self.reactor.monotonic() + self.timeout
+            # The answer comes once the tone is over
+            deadline = (self.reactor.monotonic() + self.timeout
+                        + duration_ms / 1000.)
             while b"\n" not in data and len(data) < 256:
                 remaining = deadline - self.reactor.monotonic()
                 if remaining <= 0:
-                    raise self.printer.command_error(
-                        'Creator 5 buzzer bridge did not respond')
+                    raise BeeperUnreachable('bridge did not respond')
                 ready = select.select([fd], [], [], remaining)
                 if not ready[0]:
                     continue
@@ -203,7 +152,8 @@ class Creator5RemoteBeeper:
                     (self.network_host, self.network_port),
                     timeout=self.timeout) as sock:
                 sock.sendall(line.encode('ascii'))
-                sock.settimeout(self.timeout)
+                # The answer comes once the tone is over
+                sock.settimeout(self.timeout + duration_ms / 1000.)
                 data = b""
                 while b"\n" not in data and len(data) < 256:
                     chunk = sock.recv(256)
@@ -211,47 +161,83 @@ class Creator5RemoteBeeper:
                         break
                     data += chunk
         except OSError as exc:
-            raise self.printer.command_error(
-                'Creator 5 buzzer: network bridge unreachable at %s:%d: %s'
+            raise BeeperUnreachable(
+                'network bridge unreachable at %s:%d: %s'
                 % (self.network_host, self.network_port, exc))
         self._check_reply(data)
 
+    def _send_link(self, duration_ms, frequency, level):
+        """Beep through OpenCreator's link; False when there is none."""
+        conn = http.client.HTTPConnection('127.0.0.1', LINK_PORT,
+                                          timeout=self.timeout)
+        try:
+            try:
+                conn.connect()
+            except OSError:
+                return False
+            conn.sock.settimeout(2. * self.timeout + duration_ms / 1000.)
+            conn.request('POST', '/peer/beep', json.dumps({
+                'duration': duration_ms, 'frequency': frequency,
+                'level': level}), {'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            data = response.read(1024).decode('utf-8', 'replace')
+        except (OSError, http.client.HTTPException) as exc:
+            raise BeeperUnreachable('link to the printer: %s' % (exc,))
+        finally:
+            conn.close()
+        if response.status != 200:
+            try:
+                data = json.loads(data)['error']
+            except (ValueError, KeyError, TypeError):
+                pass
+            raise BeeperUnreachable('link to the printer: %s' % (data,))
+        return True
+
     def _beep(self, duration_ms, frequency, level):
-        if self.local_command:
-            self._play_tone_local(duration_ms, frequency, level)
-            return
         try:
             self._send_remote(duration_ms, frequency, level)
-        except BeeperPortMissing:
-            # No gadget serial port for the beep channel (board pinned
-            # to 4 tunnel ports) -- fall back to the network if
-            # configured, otherwise keep the old silent-disable behavior
-            # (re-raise so cmd_C5_BUZZER latches _remote_port_missing).
-            if not self.network_host:
+        except (BeeperPortMissing, BeeperUnreachable):
+            # No gadget serial port for the beep channel (board pinned to 4
+            # tunnel ports), or nobody at its other end
+            if self.network_host:
+                self._send_network(duration_ms, frequency, level)
+            elif not self._send_link(duration_ms, frequency, level):
                 raise
-            self._send_network(duration_ms, frequency, level)
 
     def cmd_C5_BUZZER(self, gcmd):
-        if self._remote_port_missing:
-            return
         duration_ms = gcmd.get_int('DURATION', 5000, minval=1,
                                    maxval=30000)
         frequency = gcmd.get_int('FREQUENCY', 2500, minval=20, maxval=20000)
         level = gcmd.get_int('LEVEL', 100, minval=0, maxval=100)
         optional = gcmd.get_int('OPTIONAL', 0, minval=0, maxval=1)
+        if optional and self.reactor.monotonic() < self._down_until:
+            return      # each note of a tune would wait for its own timeout
         try:
             self.executor.submit(self._beep, duration_ms, frequency, level)
+            self._down_until = 0.
         except BeeperPortMissing as exc:
-            self._remote_port_missing = True
-            gcmd.respond_info(
-                'Creator 5 buzzer: %s; beep disabled for this session'
-                % (exc,))
-        except self.printer.command_error as exc:
+            if not self._told_missing:
+                self._told_missing = True
+                gcmd.respond_info(
+                    'Creator 5 buzzer: %s; beeps are skipped. To send them'
+                    ' over the network, run oc-plugin link on the printer'
+                    % (exc,))
+        except (BeeperUnreachable, self.printer.command_error) as exc:
+            if isinstance(exc, BeeperUnreachable):
+                self._down_until = self.reactor.monotonic() + RETRY_TIME
             if not optional:
-                raise
+                raise self.printer.command_error(
+                    'Creator 5 buzzer: %s' % (exc,))
             gcmd.respond_info('Creator 5 buzzer unavailable; tune skipped: %s'
                               % (exc,))
 
 
 def load_config(config):
+    if shutil.which(config.get('command', 'cmd_pwm')):
+        # The tunneled options are allowed here too, just not used
+        for option in ('serial', 'baud', 'timeout', 'network_host',
+                       'network_port'):
+            config.get(option, None)
+        return creator5_beeper.Creator5Beeper(config)
+    config.get('channel', None)
     return Creator5RemoteBeeper(config)
