@@ -33,6 +33,9 @@ struct c5_detector {
     uint8_t eddy_state, immediate, capture_pending;
     uint8_t ready, normal_mode, calibration_active;
     uint8_t stability_pending, acquisition_active, fresh_capture_count;
+    // The last samples as captured (ring holds what calibration made of them)
+    uint32_t recent[C5_RING_SIZE];
+    uint8_t recent_count, recent_index, zero_locked;
 };
 
 enum c5_pa_mode {
@@ -83,6 +86,10 @@ c5_invalidate_stream(uint8_t active)
     eboard.large_count = 0;
     eboard.immediate = 0;
     eboard.eddy_state = 0;
+    eboard.recent_count = 0;
+    eboard.recent_index = 0;
+    if (!active)
+        eboard.zero_locked = 0;
 }
 
 static void
@@ -234,6 +241,55 @@ c5_compute_statistics(uint32_t *median, uint32_t *mad)
     *mad = sorted[C5_RING_SIZE / 2];
 }
 
+// A probe move starts: zero on the last samples, then hold that zero until
+// c5_eboard_probe_end(), so calibration can't take part of a touch for it.
+// Touching lowers the count. A nozzle that is on something already, or a
+// reading far off, keeps the old zero and so triggers instead of being hidden.
+void
+c5_eboard_probe_start(void)
+{
+    irqstatus_t flag = irq_save();
+    if (eboard.normal_mode && eboard.recent_count == C5_RING_SIZE) {
+        uint32_t sorted[C5_RING_SIZE];
+        for (uint_fast8_t i = 0; i < C5_RING_SIZE; i++)
+            sorted[i] = eboard.recent[i];
+        c5_sort(sorted);
+        uint32_t median = sorted[C5_RING_SIZE / 2];
+        int32_t difference = median - eboard.baseline;
+        int32_t limit = c5_threshold_magnitude(eboard.effective_threshold);
+        if (difference > -limit && difference <= C5_LARGE_DELTA) {
+            eboard.baseline = median;
+            eboard.reference = median;
+            eboard.filtered = 0;
+            eboard.signed_delta = 0;
+            eboard.clear_count = 0;
+            eboard.assert_count = 3;
+            eboard.eddy_state = 1;
+            eboard.immediate = 0;
+        }
+    }
+    eboard.large_count = 0;
+    eboard.zero_locked = 1;
+    irq_restore(flag);
+}
+
+// Calibration starts over from fresh samples
+void
+c5_eboard_probe_end(void)
+{
+    irqstatus_t flag = irq_save();
+    if (eboard.zero_locked) {
+        eboard.zero_locked = 0;
+        eboard.ring_count = 0;
+        eboard.ring_index = 0;
+        eboard.calibration_active = 0;
+        eboard.stability_pending = 0;
+        eboard.moderate_count = 0;
+        eboard.large_count = 0;
+    }
+    irq_restore(flag);
+}
+
 static uint32_t
 c5_integer_sqrt(uint32_t mean)
 {
@@ -311,6 +367,22 @@ c5_process_calibration(void)
     irq_restore(flag);
 
     if (pending) {
+        eboard.recent[eboard.recent_index++] = sample;
+        if (eboard.recent_index == C5_RING_SIZE)
+            eboard.recent_index = 0;
+        if (eboard.recent_count < C5_RING_SIZE)
+            eboard.recent_count++;
+    }
+    if (pending && eboard.zero_locked) {
+        // Readings far off still trigger while the zero is held
+        uint16_t difference = c5_abs_s32_wrapped(sample - eboard.reference);
+        if (difference <= C5_LARGE_DELTA) {
+            eboard.large_count = 0;
+        } else if (++eboard.large_count == 15) {
+            eboard.immediate = 1;
+            eboard.large_count = 0;
+        }
+    } else if (pending) {
         uint32_t selected = c5_select_calibration(sample);
         eboard.ring[eboard.ring_index++] = selected;
         if (eboard.ring_index == C5_RING_SIZE)
@@ -507,6 +579,7 @@ c5_eboard_shutdown(void)
     pa.verdict = 0;
     pa.index = 0;
     c5_invalidate_stream(1);
+    eboard.zero_locked = 0;
     c5_schedule_calibration();
 }
 DECL_SHUTDOWN(c5_eboard_shutdown);

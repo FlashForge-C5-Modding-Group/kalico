@@ -113,6 +113,8 @@ struct trsync *trsync_oid_lookup(uint8_t oid);
 void trsync_do_trigger(struct trsync *ts, uint8_t reason);
 uint8_t c5_eboard_eddy_state(void);
 void c5_eboard_arm(void);
+void c5_eboard_probe_start(void);
+void c5_eboard_probe_end(void);
 uint8_t c5_levelboard_eddy_state(void);
 void c5_levelboard_cancel(void);
 void c5_levelboard_recover(void);
@@ -190,6 +192,8 @@ c5_eboard_eddy_state(void)
 }
 
 void c5_eboard_arm(void) { }
+void c5_eboard_probe_start(void) { }
+void c5_eboard_probe_end(void) { }
 uint8_t
 c5_levelboard_eddy_state(void)
 {

@@ -69,15 +69,19 @@ class QueryEndstops:
         gcmd.respond_raw(msg)
 
     def cmd_RECOVER_ENDSTOPS(self, gcmd):
-        recovered = 0
-        for mcu_endstop, name in self.endstops:
+        # Restarting detection takes a new zero, so nothing may be moving
+        self.printer.lookup_object("toolhead").wait_moves()
+        endstops = self.endstops + [
+            (estop.mcu_probe, name)
+            for name, estop in self.printer.lookup_objects("e_stop")
+        ]
+        recovered = []
+        for mcu_endstop, name in endstops:
             recover = getattr(mcu_endstop, "recover_endstop_state", None)
-            if recover is not None:
-                recover()
-                recovered += 1
+            if recover is not None and recover():
+                recovered.append(name)
         gcmd.respond_info(
-            "RECOVER_ENDSTOPS: requested recovery on %d endstop(s)"
-            % recovered
+            "RECOVER_ENDSTOPS: %s" % (", ".join(recovered) or "none support it")
         )
 
 

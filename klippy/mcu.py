@@ -449,7 +449,7 @@ class MCU_endstop:
         self._pullup = pin_params["pullup"]
         self._invert = pin_params["invert"]
         self._oid = self._mcu.create_oid()
-        self._home_cmd = self._query_cmd = None
+        self._home_cmd = self._query_cmd = self._recover_cmd = None
         self._mcu.register_config_callback(self._build_config)
         self._rest_ticks = 0
         self._dispatch = TriggerDispatch(mcu)
@@ -488,6 +488,12 @@ class MCU_endstop:
             oid=self._oid,
             cq=cmd_queue,
         )
+        # Only the Creator 5 eddy boards can restart their detection
+        recover_format = "endstop_recover_state oid=%c"
+        if self._mcu.try_lookup_command(recover_format) is not None:
+            self._recover_cmd = self._mcu.lookup_command(
+                recover_format, cq=cmd_queue
+            )
 
     def _check_connected(self):
         if self._mcu.non_critical_disconnected:
@@ -543,6 +549,14 @@ class MCU_endstop:
             return 0
         params = self._query_cmd.send([self._oid], minclock=clock)
         return params["pin_value"] ^ self._invert
+
+    def recover_endstop_state(self):
+        """Restart the board's detection; False if it has no such command."""
+        if self._recover_cmd is None:
+            return False
+        self._check_connected()
+        self._recover_cmd.send([self._oid])
+        return True
 
 
 class MCU_digital_out:

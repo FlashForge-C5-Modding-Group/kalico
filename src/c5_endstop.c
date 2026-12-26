@@ -27,11 +27,19 @@ struct endstop {
     uint8_t flags, sample_count, trigger_count, trigger_reason;
 };
 
-enum { ESF_PIN_HIGH=1<<0, ESF_HOMING=1<<1 };
+enum { ESF_PIN_HIGH=1<<0, ESF_HOMING=1<<1, ESF_PROBE_START=1<<2 };
 
 static uint_fast8_t endstop_oversample_event(struct timer *t);
 static uint_fast8_t endstop_oversample_event_with_value(struct timer *t,
                                                         uint8_t val);
+
+#if CONFIG_C5_EBOARD
+static uint8_t
+c5_endstop_is_probe(struct gpio_in pin)
+{
+    return pin.regs == GPIOG && pin.bit == GPIO2BIT(GPIO('G', 0));
+}
+#endif
 
 static uint8_t
 c5_endstop_read(struct gpio_in pin)
@@ -40,7 +48,7 @@ c5_endstop_read(struct gpio_in pin)
     if (pin.regs == GPIOD && pin.bit == GPIO2BIT(GPIO('D', 0)))
         return c5_levelboard_eddy_state();
 #elif CONFIG_C5_EBOARD
-    if (pin.regs == GPIOG && pin.bit == GPIO2BIT(GPIO('G', 0)))
+    if (c5_endstop_is_probe(pin))
         return c5_eboard_eddy_state();
 #endif
     return gpio_in_read(pin);
@@ -51,6 +59,14 @@ static uint_fast8_t
 endstop_event(struct timer *t)
 {
     struct endstop *e = container_of(t, struct endstop, time);
+#if CONFIG_C5_EBOARD
+    // At the clock the move starts, not when the command comes: the nozzle
+    // can still be on the bed from the last touch then
+    if (e->flags & ESF_PROBE_START) {
+        e->flags &= ~ESF_PROBE_START;
+        c5_eboard_probe_start();
+    }
+#endif
     uint8_t val = c5_endstop_read(e->pin);
     uint32_t nextwake = e->time.waketime + e->rest_time;
     if ((val ? ~e->flags : e->flags) & ESF_PIN_HIGH) {
@@ -135,6 +151,9 @@ command_endstop_home(uint32_t *args)
         e->flags = 0;
 #if CONFIG_C5_LEVELBOARD
         c5_levelboard_cancel();
+#elif CONFIG_C5_EBOARD
+        if (c5_endstop_is_probe(e->pin))
+            c5_eboard_probe_end();
 #endif
         return;
     }
@@ -145,6 +164,10 @@ command_endstop_home(uint32_t *args)
     e->time.func = endstop_event;
     e->trigger_count = e->sample_count;
     e->flags = ESF_HOMING | (args[5] ? ESF_PIN_HIGH : 0);
+#if CONFIG_C5_EBOARD
+    if (c5_endstop_is_probe(e->pin))
+        e->flags |= ESF_PROBE_START;
+#endif
     e->ts = trsync_oid_lookup(args[6]);
     e->trigger_reason = args[7];
     sched_add_timer(&e->time);
@@ -165,6 +188,8 @@ command_endstop_recover_state(uint32_t *args)
 #if CONFIG_C5_LEVELBOARD
     c5_levelboard_recover();
 #elif CONFIG_C5_EBOARD
+    if (c5_endstop_is_probe(e->pin))
+        c5_eboard_probe_end();
     c5_eboard_arm();
 #endif
     irq_enable();

@@ -589,6 +589,60 @@ run_commands(void)
     return failures;
 }
 
+static void
+feed_probe(uint16_t interval, unsigned count)
+{
+    struct timer timer = { 0 };
+    while (count--) {
+        model_clock += 400u * CLOCKS_PER_US;
+        c5_eboard_capture(interval);
+        c5_eboard_task();
+        timer.waketime = model_clock;
+        c5_calibration_event(&timer);
+    }
+}
+
+// The zero is taken at the start of a probe move and held until its end
+static int
+run_probe_zero(void)
+{
+    int failures = 0;
+    reset_model(0);
+    feed_probe(40000, 6000);
+    feed_probe(39990, 20);
+    c5_eboard_probe_start();
+    failures += expect_u32("probe start zeros on the last samples",
+                           eboard.baseline, 39990);
+    failures += expect_u32("in the air is not triggered",
+                           c5_eboard_eddy_state(), 1);
+    feed_probe(39975, 12000);
+    failures += expect_u32("a light touch does not move the held zero",
+                           eboard.baseline, 39990);
+    feed_probe(39960, 20);
+    failures += expect_u32("the touch triggers", c5_eboard_eddy_state(), 0);
+    c5_eboard_probe_end();
+
+    reset_model(0);
+    feed_probe(40000, 6000);
+    feed_probe(39940, 20);
+    c5_eboard_probe_start();
+    failures += expect_u32("a pressed nozzle keeps the old zero",
+                           eboard.baseline, 40000);
+    feed_probe(39940, 5);
+    failures += expect_u32("a pressed nozzle triggers",
+                           c5_eboard_eddy_state(), 0);
+    c5_eboard_probe_end();
+    feed_probe(39990, 12000);
+    failures += expect_u32("calibration goes on after the probe",
+                           eboard.baseline, 39990);
+
+    c5_eboard_probe_start();
+    c5_eboard_shutdown();
+    failures += expect_u32("shutdown releases the zero",
+                           eboard.zero_locked, 0);
+    return failures;
+}
+
 int
 main(void)
 {
@@ -601,5 +655,6 @@ main(void)
     failures += run_pa_frames_and_transitions();
     failures += run_shutdown_recovery();
     failures += run_commands();
+    failures += run_probe_zero();
     return failures ? 1 : 0;
 }

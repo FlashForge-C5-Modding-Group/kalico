@@ -1012,6 +1012,9 @@ class ProbeEndstopWrapper:
         self.home_start = self.mcu_endstop.home_start
         self.home_wait = self.mcu_endstop.home_wait
         self.query_endstop = self.mcu_endstop.query_endstop
+        self.recover_endstop_state = getattr(
+            self.mcu_endstop, "recover_endstop_state", None
+        )
         # multi probes state
         self.multi = "OFF"
 
