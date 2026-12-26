@@ -191,8 +191,6 @@ config WANT_TMCUART
     default n if C5_MAINBOARDGD
 config WANT_NEOPIXEL
     default n if C5_MAINBOARDGD
-config WANT_PULSE_COUNTER
-    default n if C5_MAINBOARDGD
 config WANT_SOFTWARE_SPI
     default n if C5_MAINBOARDGD
 config WANT_SOFTWARE_I2C

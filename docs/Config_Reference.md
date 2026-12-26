@@ -3884,6 +3884,9 @@ pin:
 #   enough for fans below 10000 RPM at 2 PPR. This must be smaller than
 #   30/(tachometer_ppr*rpm), with some margin, where rpm is the
 #   maximum speed (in RPM) of the fan.
+#tachometer_optional: False
+#   If True, a micro-controller firmware built without pulse counters
+#   only leaves out the RPM, instead of stopping Klipper with an error.
 #enable_pin:
 #   Optional pin to enable power to the fan. This can be useful for fans
 #   with dedicated PWM inputs. Some of these fans stay on even at 0% PWM

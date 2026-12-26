@@ -116,6 +116,8 @@ class Heater:
         self.verify_mainthread_time = -999.0
         self.lock = threading.Lock()
         self.last_temp = self.smoothed_temp = self.target_temp = 0.0
+        # Why the heater was turned off for safety, until it is turned on again
+        self.stop_reason = None
         self.last_temp_time = 0.0
         # pwm caching
         self.next_pwm_time = 0.0
@@ -265,6 +267,13 @@ class Heater:
             if degrees != 0.0 and hasattr(self.control, "check_valid"):
                 self.control.check_valid()
             self.target_temp = degrees
+            if degrees:
+                self.stop_reason = None
+
+    def stop(self, reason):
+        """Turn the heater off and fail any TEMPERATURE_WAIT for it."""
+        self.set_temp(0.0)
+        self.stop_reason = reason
 
     def get_temp(self, eventtime):
         est_print_time = self.mcu_pwm.get_mcu().estimated_print_time(eventtime)
@@ -1552,6 +1561,9 @@ class PrinterHeaters:
             temp, _ = sensor.get_temp(eventtime)
             if temp >= min_temp and temp <= max_temp:
                 return False
+            stop_reason = getattr(sensor, "stop_reason", None)
+            if stop_reason and temp < min_temp:
+                raise gcmd.error(stop_reason)
             gcmd.respond_raw(self._get_temp(eventtime))
             return True
 

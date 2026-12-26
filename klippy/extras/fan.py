@@ -162,13 +162,16 @@ class FanTachometer:
             poll_time = config.getfloat(
                 "tachometer_poll_interval", 0.0015, above=0.0
             )
+            # With tachometer_optional an MCU firmware without counters only
+            # means no rpm, instead of a config error
+            optional = config.getboolean("tachometer_optional", False)
             sample_time = 1.0
             self._freq_counter = pulse_counter.FrequencyCounter(
-                printer, pin, sample_time, poll_time
+                printer, pin, sample_time, poll_time, optional
             )
 
     def get_status(self, eventtime):
-        if self._freq_counter is not None:
+        if self._freq_counter is not None and self._freq_counter.is_available():
             rpm = self._freq_counter.get_frequency() * 30.0 / self.ppr
         else:
             rpm = None

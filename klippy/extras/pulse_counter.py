@@ -6,7 +6,7 @@
 
 
 class MCU_counter:
-    def __init__(self, printer, pin, sample_time, poll_time):
+    def __init__(self, printer, pin, sample_time, poll_time, optional=False):
         ppins = printer.lookup_object("pins")
         pin_params = ppins.lookup_pin(pin, can_pullup=True)
         self._mcu = pin_params["chip"]
@@ -18,9 +18,17 @@ class MCU_counter:
         self._sample_time = sample_time
         self._callback = None
         self._last_count = 0
+        # An optional counter is left out when the MCU firmware has no counters
+        self._optional = optional
+        self.available = True
         self._mcu.register_config_callback(self.build_config)
 
     def build_config(self):
+        if self._optional and not self._mcu.try_lookup_command(
+            "config_counter oid=%c pin=%u pull_up=%c"
+        ):
+            self.available = False
+            return
         self._mcu.add_config_cmd(
             "config_counter oid=%d pin=%s pull_up=%d"
             % (self._oid, self._pin, self._pullup)
@@ -59,11 +67,13 @@ class MCU_counter:
 
 
 class FrequencyCounter:
-    def __init__(self, printer, pin, sample_time, poll_time):
+    def __init__(self, printer, pin, sample_time, poll_time, optional=False):
         self._callback = None
         self._last_time = self._last_count = None
         self._freq = 0.0
-        self._counter = MCU_counter(printer, pin, sample_time, poll_time)
+        self._counter = MCU_counter(
+            printer, pin, sample_time, poll_time, optional
+        )
         self._counter.setup_callback(self._counter_callback)
 
     def _counter_callback(self, time, count, count_time):
@@ -81,6 +91,9 @@ class FrequencyCounter:
             if self._callback is not None:
                 self._callback(time, self._freq)
         self._last_count = count
+
+    def is_available(self):
+        return self._counter.available
 
     def get_frequency(self):
         return self._freq

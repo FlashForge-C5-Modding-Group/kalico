@@ -707,6 +707,9 @@ BOARD_PROFILES = {
             ("buttons_query oid=%c clock=%u rest_ticks=%u "
              "retransmit_count=%c invert=%c"),
             "buttons_ack oid=%c count=%c",
+            "config_counter oid=%c pin=%u pull_up=%c",
+            ("query_counter oid=%c clock=%u poll_ticks=%u "
+             "sample_ticks=%u"),
             "config_mclib oid=%c stepper=%u rs=%u ls=%u km=%u",
             "mclib_config_microstep oid=%c interpolate=%c mstep=%u",
             "mclib_config_stalldetect oid=%c stallthrs=%u",
@@ -728,6 +731,8 @@ BOARD_PROFILES = {
             "analog_in_state oid=%c next_clock=%u value=%hu",
             "buttons_state oid=%c ack_count=%c state=%*s",
             "mcu_version year=%u date=%u version=%u",
+            ("counter_state oid=%c next_clock=%u count=%u "
+             "count_clock=%u"),
         },
         "forbidden_commands": {
             "config_reset", "endstop_recover_state", "get_basic_param",
@@ -737,7 +742,6 @@ BOARD_PROFILES = {
             "query_lis2dw_status", "mclib_set_pid_params",
             "mclib_identify_motor", "remove_peel", "pa_action",
             "get_emcu_pa_value", "config_tmcuart", "config_neopixel",
-            "config_counter",
         } | TRIMMED_DRIVER_COMMANDS,
         "forbidden_responses": {
             "endstop_recover_state", "param_value", "peel_data",

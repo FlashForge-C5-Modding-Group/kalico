@@ -93,6 +93,8 @@ MAINBOARD_REQUIRED_COMMANDS = {
     ("buttons_query oid=%c clock=%u rest_ticks=%u retransmit_count=%c "
      "invert=%c"),
     "buttons_ack oid=%c count=%c",
+    "config_counter oid=%c pin=%u pull_up=%c",
+    "query_counter oid=%c clock=%u poll_ticks=%u sample_ticks=%u",
     "config_mclib oid=%c stepper=%u rs=%u ls=%u km=%u",
     "mclib_config_microstep oid=%c interpolate=%c mstep=%u",
     "mclib_config_stalldetect oid=%c stallthrs=%u",
@@ -115,6 +117,7 @@ MAINBOARD_REQUIRED_RESPONSES = {
     "analog_in_state oid=%c next_clock=%u value=%hu",
     "buttons_state oid=%c ack_count=%c state=%*s",
     "mcu_version year=%u date=%u version=%u",
+    "counter_state oid=%c next_clock=%u count=%u count_clock=%u",
 }
 
 MAINBOARD_OPTIONAL_GENERIC_RESPONSES = {
