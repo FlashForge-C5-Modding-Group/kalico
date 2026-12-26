@@ -942,6 +942,104 @@ test_next_step_interpolation(void)
                        phase_angle(phase - inc + 1), 1e-6f);
 }
 
+// An X motor (1.7 ohm, 2.6 mH, 50 pole pairs) with a load, driven up to
+// speed (mm/s), along at it and back to a stop. Returns the most current
+// while slowing down; slipped is set if it ended elsewhere.
+static float
+run_loaded_move(float speed, float accel, float load, uint8_t *slipped)
+{
+    struct c5_mclib_motor m;
+    struct c5_mclib_output out;
+    const double step = 40.4 / 3200., dt = 5e-6, ke = 0.1729;
+    const double ramp = speed / accel, cruise = 0.05, start = 0.05;
+    const double ramp_dist = 0.5 * accel * ramp * ramp;
+    const double total = 2. * ramp_dist + speed * cruise;
+    const uint32_t steps = (uint32_t)(total / step);
+    double ia = 0., ib = 0., omega = 0.;
+    double theta = 0.75 * M_PI;     // rotor at rest, a quarter turn ahead
+    double origin = theta;
+    float peak = 0.0f;
+    uint32_t done = 0;
+
+    memset(&m, 0, sizeof(m));
+    c5_mclib_init(&m, 0);
+    c5_mclib_configure(&m, 1700, 2600, 172900);
+    c5_mclib_microstep(&m, 1, 4);
+    c5_mclib_current(&m, 1800, 1500);
+    c5_mclib_feedforward(&m, 100);
+    c5_mclib_direction(&m, 1);
+    c5_mclib_enable(&m, 0);
+
+    double due = -1.;
+    for (uint32_t k = 1; k * 5e-5 < start + 2. * ramp + cruise + 0.05; k++) {
+        double t = k * 5e-5;
+        while (done < steps) {
+            if (due < 0.) {
+                double x = (done + 0.5) * step;
+                if (x < ramp_dist)
+                    due = sqrt(2. * x / accel);
+                else if (x < total - ramp_dist)
+                    due = ramp + (x - ramp_dist) / speed;
+                else
+                    due = 2. * ramp + cruise
+                        - sqrt(2. * fmax(total - x, 0.) / accel);
+                due += start;
+                c5_mclib_next_step(&m, (uint32_t)(due * 1e8), C5_NEXT_AT);
+            }
+            if (due > t)
+                break;
+            c5_mclib_step(&m, (uint32_t)(due * 1e8));
+            due = -1.;
+            if (++done == steps)
+                c5_mclib_next_step(&m, 0, C5_NEXT_NONE);
+        }
+        c5_mclib_update(&m, (uint32_t)(t * 1e8), ia, ib, &out);
+        for (uint8_t i = 0; i < 10; i++) {
+            double s = sin(theta), c = cos(theta);
+            ia += dt * (m.previous_voltage_a - 1.7 * ia + ke * omega * s)
+                / 0.0026;
+            ib += dt * (m.previous_voltage_b - 1.7 * ib - ke * omega * c)
+                / 0.0026;
+            double friction = fabs(omega) > 0.05
+                ? copysign(0.03, omega) : 0.03 * omega / 0.05;
+            omega += dt * (ke * (ib * c - ia * s) - 4e-4 * omega - friction
+                           - load) / 2.8e-5;
+            theta += dt * omega * 50.;
+        }
+        if (t > start + ramp + cruise)
+            peak = fmaxf(peak, (float)hypot(ia, ib));
+    }
+    *slipped = fabs(theta - origin - steps * (M_PI / 32.)) > M_PI;
+    return peak;
+}
+
+static void
+test_loaded_moves(void)
+{
+    uint8_t slipped;
+    // Above ~380 mm/s the voltage can't drive the whole 1.8 A. Slowing down
+    // from there used to overshoot it to 2.2 A and more.
+    static const float speeds[] = { 200.f, 420.f, 500.f, 550.f, 600.f };
+    for (uint8_t i = 0; i < ARRAY_SIZE(speeds); i++) {
+        float peak = run_loaded_move(speeds[i], 10000.f, 0.0f, &slipped);
+        CHECK(!slipped, "an unloaded move must not slip");
+        if (peak > 2.0f) {
+            fprintf(stderr, "slowing from %.0f mm/s: %.2f A\n",
+                    (double)speeds[i], (double)peak);
+            failures++;
+        }
+    }
+    // and the load it held before still has to fit
+    run_loaded_move(300.f, 10000.f, 0.20f, &slipped);
+    CHECK(!slipped, "0.20 Nm at 300 mm/s must hold");
+    run_loaded_move(550.f, 10000.f, 0.19f, &slipped);
+    CHECK(!slipped, "0.19 Nm at 550 mm/s must hold");
+    run_loaded_move(600.f, 10000.f, 0.16f, &slipped);
+    CHECK(!slipped, "0.16 Nm at 600 mm/s must hold");
+    run_loaded_move(300.f, 10000.f, 0.30f, &slipped);
+    CHECK(slipped, "more than the motor's torque must slip");
+}
+
 // The correction for one table harmonic, as vfa_correction sends it: lead
 // for the current loop, angle run ahead by the delay
 static float
@@ -1120,6 +1218,7 @@ main(void)
     test_pi_saturation_reversal_recovery();
     test_zero_period_steps();
     test_next_step_interpolation();
+    test_loaded_moves();
     test_ripple_correction();
     test_ripple_replaces_stock_damping();
     test_stock_boot_microstep_defaults();

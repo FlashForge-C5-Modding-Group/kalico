@@ -1179,13 +1179,32 @@ leave_fast_mode(struct c5_mclib_motor *m)
     sine_cosine(m->command_angle, &sine, &cosine);
     forward_transform(m->previous_voltage_a, m->previous_voltage_b,
                       sine, cosine, &vd, &vq);
-    if (m->feedforward_gain > 0.0f && m->mode == MODE_RUN && m->axis < 2u) {
+    if (m->mode == MODE_RUN && m->axis < 2u) {
         // fast mode doesn't run the feedforward: start it at the speed now
         m->ff_omega = feedforward_omega(m);
+        m->slow_omega = __builtin_fabsf(m->ff_omega);
         vd -= feedforward_volts(m, m->ff_omega);
     }
     m->d_pi.integral = vd;
     m->q_pi.integral = vq;
+}
+
+// Share of the voltage that couldn't be applied taken back out of an integral
+// each period, about 0.5 ms
+#define UNWIND 0.1f
+// The speed is falling when its ~300 Hz low-pass is this much under a ~30 Hz
+// one (5% is about 5000 mm/s^2 at 500 mm/s)
+#define SLOW_SPEED_LP 0.0094f
+#define FALLING 0.95f
+
+// Out of voltage the current can't reach its reference, and an integral
+// that keeps growing overshoots it (by a quarter at 500 mm/s) once a slower
+// speed frees the voltage again. Only while slowing down: at a steady or
+// rising speed the full integral keeps more load from slipping the motor.
+C5_FAST static void
+pi_unwind(struct c5_mclib_pi *pi, float applied)
+{
+    pi->integral += UNWIND * (applied - pi->integral - pi->kp * pi->error);
 }
 
 C5_FAST static void
@@ -1212,15 +1231,21 @@ nonfast_control(struct c5_mclib_motor *m, float ia, float ib,
         m->timing.d_integral_sum += d_int < 0.0f ? -d_int : d_int;
         m->timing.d_integral_samples++;
     }
-    if (m->feedforward_gain > 0.0f)
-        m->requested_d += feedforward_d(m);
+    float ahead = 0.0f;
+    if (m->axis < 2u) {
+        ahead = feedforward_d(m);
+        m->requested_d += ahead;
+    }
 
+    uint8_t limited = 0u;
     if (m->requested_d > VOLTAGE_LIMIT) {
         m->requested_d = VOLTAGE_LIMIT;
         m->requested_q = 0.0f;
+        limited = 1u;
     } else if (m->requested_d < -VOLTAGE_LIMIT) {
         m->requested_d = -VOLTAGE_LIMIT;
         m->requested_q = 0.0f;
+        limited = 1u;
     } else {
         float magnitude = m->requested_d * m->requested_d
             + m->requested_q * m->requested_q;
@@ -1228,7 +1253,14 @@ nonfast_control(struct c5_mclib_motor *m, float ia, float ib,
             float q = sqrt_positive(VOLTAGE_LIMIT_SQUARED
                                     - m->requested_d * m->requested_d);
             m->requested_q = m->requested_q < 0.0f ? -q : q;
+            limited = 1u;
         }
+    }
+    float speed = __builtin_fabsf(m->ff_omega);
+    m->slow_omega += SLOW_SPEED_LP * (speed - m->slow_omega);
+    if (limited && speed < FALLING * m->slow_omega) {
+        pi_unwind(&m->d_pi, m->requested_d - ahead);
+        pi_unwind(&m->q_pi, m->requested_q);
     }
 }
 

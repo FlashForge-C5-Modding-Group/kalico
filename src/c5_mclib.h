@@ -100,7 +100,7 @@ struct c5_mclib_motor {
     uint32_t crossover_hysteresis;
     float feedforward_gain;
     // commanded speed for the feedforward, low-passed (rad/s electrical)
-    float ff_omega;
+    float ff_omega, slow_omega;
     // current PI gains at 100% (1 kHz bandwidth), for c5_mclib_pi_scale()
     float pi_kp_base, pi_ki_base;
     float command_angle, stall_threshold;

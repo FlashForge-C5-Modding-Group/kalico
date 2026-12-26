@@ -25,6 +25,14 @@ It is off by default (`feedforward: 0`). To try it:
 To keep it, add `feedforward: 100` (or the gain that worked best) under `[mclib stepper_x]` and
 `[mclib stepper_y]`. Z ignores it.
 
+## Out of voltage
+
+Above about 380 mm/s of motor speed (270 mm/s of a diagonal move) 24 V can't drive the whole 1.8 A any more, and
+the current PI's integrals fill up. Slowing down, they used to push the current to 2.2 A and more once the voltage
+was enough again. They now follow the voltage that was really applied, but only while the speed falls: at a steady
+or rising speed the full integral lets the motor take more load. In a simulated motor the peak is about 1.9 A from
+500 mm/s at 10000 mm/s^2 (was 2.24 A), and it slips at the same loads as before.
+
 ## Current bandwidth
 
 `current_bandwidth` scales the current PI gains (100 = stock, about 1 kHz). While X/Y move, the current loop
