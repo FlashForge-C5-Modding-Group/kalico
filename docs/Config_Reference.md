@@ -1851,6 +1851,11 @@ home_xy_position:
 #z_hop_speed: 15.0
 #   Speed (in mm/s) at which the Z axis is lifted prior to homing. The
 #   default is 15 mm/s.
+#pin:
+#   Endstop at the far end of Z travel. When set, a z_hop made while Z
+#   is not homed stops as soon as this triggers. On the Creator 5, PJ11
+#   is the Z motor's stall flag, which needs a z_hop_speed of at least
+#   3 mm/s. The default is no endstop.
 #move_to_previous: False
 #   When set to True, the X and Y axes are reset to their previous
 #   positions after Z axis homing. The default is False.

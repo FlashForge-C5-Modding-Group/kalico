@@ -3,6 +3,40 @@
 # Copyright (C) 2019 Florian Heilmann <Florian.Heilmann@gmx.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+from . import homing
+
+
+# Optional endstop watched while the z_hop is made with an unknown Z position
+class HopEndstop:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        ppins = self.printer.lookup_object("pins")
+        self.mcu_endstop = ppins.setup_pin("endstop", config.get("pin"))
+        self.printer.register_event_handler(
+            "klippy:mcu_identify", self._handle_mcu_identify
+        )
+
+    def _handle_mcu_identify(self):
+        kin = self.printer.lookup_object("toolhead").get_kinematics()
+        for stepper in kin.get_steppers():
+            if stepper.is_active_axis("z"):
+                self.mcu_endstop.add_stepper(stepper)
+
+    def hop(self, toolhead, distance, speed, gcmd):
+        start = toolhead.get_position()
+        target = list(start)
+        target[2] += distance
+        hmove = homing.HomingMove(
+            self.printer, [(self.mcu_endstop, "z_hop")], toolhead, gcmd
+        )
+        # Not triggering is the normal case
+        hmove.homing_move(target, speed, probe_pos=True, check_triggered=False)
+        moved = toolhead.get_position()[2] - start[2]
+        if moved < distance - 0.01:
+            gcmd.respond_info(
+                "Z hop stopped by its endstop after %.2f of %.2f mm"
+                % (moved, distance)
+            )
 
 
 class SafeZHoming:
@@ -13,6 +47,10 @@ class SafeZHoming:
 
         self.z_hop = config.getfloat("z_hop", default=0.0)
         self.z_hop_speed = config.getfloat("z_hop_speed", 15.0, above=0.0)
+
+        self.hop_endstop = None
+        if config.get("pin", None) is not None:
+            self.hop_endstop = HopEndstop(config)
 
         zconfig = config.getsection("stepper_z")
         self.max_z = zconfig.getfloat("position_max", note_valid=False)
@@ -46,8 +84,17 @@ class SafeZHoming:
                 # Always perform the z_hop if the Z axis is not homed
                 pos[2] = 0
                 toolhead.set_position(pos, homing_axes="z")
-                toolhead.manual_move([None, None, self.z_hop], self.z_hop_speed)
-                toolhead.get_kinematics().clear_homing_state("z")
+                try:
+                    if self.hop_endstop is not None:
+                        self.hop_endstop.hop(
+                            toolhead, self.z_hop, self.z_hop_speed, gcmd
+                        )
+                    else:
+                        toolhead.manual_move(
+                            [None, None, self.z_hop], self.z_hop_speed
+                        )
+                finally:
+                    toolhead.get_kinematics().clear_homing_state("z")
             elif pos[2] < self.z_hop:
                 # If the Z axis is homed, and below z_hop, lift it to z_hop
                 toolhead.manual_move([None, None, self.z_hop], self.z_hop_speed)
