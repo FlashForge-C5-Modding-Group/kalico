@@ -1353,13 +1353,21 @@ class afc:
         """
         Common function for return resume speed
         """
-        return self.resume_speed if self.resume_speed > 0 else self.speed
+        return self._creator5_speed(self.resume_speed) if self.resume_speed > 0 else self.speed
 
     def _get_resume_speedz(self):
         """
         Common function for return resume z speed
         """
-        return self.resume_z_speed if self.resume_z_speed > 0 else self.speed
+        return self._creator5_speed(self.resume_z_speed) if self.resume_z_speed > 0 else self.speed
+
+    def _creator5_speed(self, speed):
+        """
+        Slows a configured speed by M220 while the Creator 5's gentle_toolchange switch is on.
+        The gcode speed used without one already includes M220.
+        """
+        creator5 = self.printer.lookup_object('creator5_toolchanger', None)
+        return creator5.tool_change_speed(speed) if creator5 is not None else speed
 
     def move_z_pos(self, z_amount, string="", wait_moves=False):
         """

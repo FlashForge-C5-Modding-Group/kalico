@@ -1029,8 +1029,11 @@ class Creator5OffsetTests(unittest.TestCase):
         ])
         board._pause_ms.assert_any_call(1800)
 
-    def _changing_board(self, gentle):
+    def _changing_board(self, gentle, speed_factor=1.):
         board = self.board
+        board.clear_travel_speed = 600.
+        board.printer.lookup_object.return_value.get_status.return_value = {
+            'homing_origin': (0., 0., 2., 0.), 'speed_factor': speed_factor}
         board.approach_x, board.pre_dock_x = 250., 292.
         board.pullback, board.pullback_slow_distance = 60., 20.
         board.dock_predock_offset = 6.
@@ -1071,6 +1074,25 @@ class Creator5OffsetTests(unittest.TestCase):
         board = self._changing_board(True)
         self.assertEqual(board._travel_speed(80.), 80.)
         self.assertEqual(board._contact_speed(20.), 20.)
+
+    def test_only_a_gentle_toolchange_follows_m220(self):
+        # The last case is held at the speeds of a normal change
+        for gentle, factor, fast, contact, pull in (
+                (False, .5, 36000., 5400., 9600.),
+                (True, .5, 7500., 1800., 1800.),
+                (True, 1.2, 18000., 4320., 4320.),
+                (True, 10., 36000., 5400., 9600.)):
+            with self.subTest(gentle=gentle, factor=factor):
+                board = self._changing_board(gentle, factor)
+                board._dock(GCmd(), 0)
+                self.assertEqual(
+                    [call.kwargs['feed'] for call in board._move.call_args_list],
+                    [fast, fast, fast, contact, fast])
+                board._move.reset_mock()
+                board._pickup(GCmd(), 1)
+                self.assertEqual(
+                    [call.kwargs['feed'] for call in board._move.call_args_list],
+                    [fast, fast, fast, contact, pull, fast])
 
     def test_gentle_toolchange_caps_acceleration_and_gives_the_prints_back(self):
         for gentle, given, during in ((False, None, 30000), (True, None, 10000),

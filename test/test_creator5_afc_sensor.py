@@ -668,6 +668,23 @@ class Creator5AfcSensorTest(unittest.TestCase):
         afc.afcDeltaTime.log_total_time.assert_called_once_with(
             'Total change time:')
 
+    def test_return_to_the_print_follows_the_toolchangers_speed(self):
+        scale = load_method('AFC.py', 'afc', '_creator5_speed')
+        toolchanger = mock.Mock(tool_change_speed=lambda speed: speed * .5)
+        for name, setting in (('_get_resume_speed', 'resume_speed'),
+                              ('_get_resume_speedz', 'resume_z_speed')):
+            resume = load_method('AFC.py', 'afc', name)
+            for found, configured, expected in (
+                    (toolchanger, 600., 300.), (None, 600., 600.),
+                    # the gcode speed already includes M220
+                    (toolchanger, 0., 80.)):
+                with self.subTest(name=name, found=found, set=configured):
+                    afc = types.SimpleNamespace(speed=80., printer=mock.Mock())
+                    afc.printer.lookup_object.return_value = found
+                    afc._creator5_speed = lambda speed: scale(afc, speed)
+                    setattr(afc, setting, configured)
+                    self.assertEqual(resume(afc), expected)
+
     def _restore_afc(self, current_z, old_offset, new_offset):
         restore = load_method('AFC.py', 'afc', 'restore_pos', {
             'round_floats': lambda value: value,

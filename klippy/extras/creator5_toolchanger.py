@@ -146,6 +146,7 @@ class Creator5Toolchanger:
     _pending_start_delay = None
     # None until the config is read: full speed
     gentle_toolchange_switch = None
+    gentle_toolchange_speed = gentle_toolchange_contact_speed = math.inf
     # Purge wipe settings; saved values are loaded at klippy:ready
     purge_wipe_switch = None
     purge_wipe_corners = PURGE_WIPE_PAD   # (x1, y1, x2, y2), G-code X/Y
@@ -667,15 +668,23 @@ class Creator5Toolchanger:
         switch = self.gentle_toolchange_switch
         return switch is not None and switch.enabled
 
+    def tool_change_speed(self, speed, limit=math.inf):
+        """A tool change's speed (mm/s). A gentle one keeps to limit and
+        follows M220, but is never faster than a normal change."""
+        if not self._gentle():
+            return speed
+        factor = self.printer.lookup_object('gcode_move').get_status()[
+            'speed_factor']
+        return min(speed, min(speed, limit) * factor)
+
     def _travel_speed(self, speed):
         """A tool change's speed (mm/s) where nothing is touched."""
-        return (min(speed, self.gentle_toolchange_speed) if self._gentle()
-                else speed)
+        return self.tool_change_speed(speed, self.gentle_toolchange_speed)
 
     def _contact_speed(self, speed):
         """The same into a holder, and out of it with a head."""
-        return (min(speed, self.gentle_toolchange_contact_speed)
-                if self._gentle() else speed)
+        return self.tool_change_speed(speed,
+                                      self.gentle_toolchange_contact_speed)
 
     def cmd_park_carriage(self, gcmd):
         """Move the carriage inboard of the docks, then to park_x/park_y."""
@@ -1418,8 +1427,8 @@ class Creator5Toolchanger:
     def _raise_z(self):
         toolhead = self.printer.lookup_object('toolhead')
         if toolhead.get_position()[2] < self.safe_z:
-            self._move(z=self.safe_z,
-                       feed=self.clearance_z_speed * 60.)
+            self._move(z=self.safe_z, feed=self.tool_change_speed(
+                self.clearance_z_speed) * 60.)
 
     def _lift_after_offset_calibration(self, gcmd):
         # Leave the levelboard target vertically before AFC docks or swaps
@@ -1466,7 +1475,8 @@ class Creator5Toolchanger:
         x, y = toolhead.get_position()[:2]
         if (self.purge_exit_x > 0. and x > self.prep_approach_x + .001
                 and y > self.prep_approach_y + .001):
-            self._move(x=x - self.purge_exit_x, feed=3000)
+            self._move(x=x - self.purge_exit_x,
+                       feed=self.tool_change_speed(50.) * 60.)
 
     def cmd_leave_purge_bucket(self, gcmd):
         # Runs mid-print after a notower purge: no door or sensor checks.
@@ -2011,7 +2021,7 @@ class Creator5Toolchanger:
             feed = approach_feed
             if attempt:
                 # The head is still latched: back it out and approach again.
-                feed = self.dock_retry_speed * 60.
+                feed = self.tool_change_speed(self.dock_retry_speed) * 60.
                 self._move(x=x - 10., feed=feed)
             self._move(x=x, feed=feed)
             self._run('M400')
@@ -2045,14 +2055,15 @@ class Creator5Toolchanger:
             'Re-homing X/Y at Z%+.1f and docking again'
             % (tool, approaches, self.dock_rehome_z))
         self._move(x=x - self.dock_predock_offset,
-                   feed=self.dock_retry_speed * 60.)
+                   feed=self.tool_change_speed(self.dock_retry_speed) * 60.)
         toolhead = self.printer.lookup_object('toolhead')
         status = toolhead.get_status(self.printer.get_reactor().monotonic())
         if self.dock_rehome_z and 'z' in status.get('homed_axes', ''):
             z = toolhead.get_position()[2] + self.dock_rehome_z
             z = min(max(z, status['axis_minimum'].z),
                     status['axis_maximum'].z)
-            self._move(z=z, feed=self.clearance_z_speed * 60.)
+            self._move(z=z, feed=self.tool_change_speed(
+                self.clearance_z_speed) * 60.)
         self._run('G28 X Y')
 
     def _dock(self, gcmd, tool, raise_z=True):
@@ -3867,8 +3878,12 @@ class Creator5Toolchanger:
                 'prep_approach_x': self.prep_approach_x,
                 'prep_approach_y': self.prep_approach_y,
                 'purge_retract': PURGE_RETRACT_MM,
-                # mm/s, for RESUME's return to the print
-                'travel_speed': self._travel_speed(self.clear_travel_speed),
+                # mm/s, for RESUME's return to the print. Without M220: the
+                # macros' own G1 moves apply it.
+                'travel_speed': (min(self.clear_travel_speed,
+                                     self.gentle_toolchange_speed)
+                                 if self._gentle()
+                                 else self.clear_travel_speed),
                 # Purge wipe pad (G-code X/Y), its stroke count and speed
                 # (mm/min), and where a pad may go
                 'purge_wipe_x1': corners[0], 'purge_wipe_y1': corners[1],
