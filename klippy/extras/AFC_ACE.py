@@ -666,7 +666,9 @@ class afcACE(afcUnit):
         """
         Check for the ACE, waiting up to missing_ace_wait seconds when the host
         booted less than two minutes ago (USB may still be enumerating). Runs in
-        klippy:connect, before the reactor serves anything else.
+        klippy:connect, after the MCUs are connected: the reactor has to go on,
+        as a clock that isn't read for some seconds is lost (the mainboard's
+        wraps every 7).
 
         :return bool: True once the ACE is present
         """
@@ -679,9 +681,10 @@ class afcACE(afcUnit):
             uptime = 1e9
         if uptime > 120.0:
             return False
-        deadline = time.monotonic() + self.missing_ace_wait
-        while time.monotonic() < deadline:
-            time.sleep(0.5)
+        reactor = self.printer.get_reactor()
+        deadline = reactor.monotonic() + self.missing_ace_wait
+        while reactor.monotonic() < deadline:
+            reactor.pause(reactor.monotonic() + 0.5)
             if self._ace_hardware_present():
                 return True
         return False
@@ -697,7 +700,8 @@ class afcACE(afcUnit):
         self.afc = self.printer.lookup_object('AFC')
         self.afc.absent_units[self.name] = self
         msg = (f"{self.name}: no ACE found on USB ({self.serial_port}), running without it. "
-               "Plug it in and restart Klipper to use it.")
+               "Plug it in and restart Klipper to use it. "
+               f"On USB now: {', '.join(_usb_devices()) or 'nothing'}")
         self.logger.info(msg)
         logging.info(f"AFC_ACE {msg}")
         self.printer.send_event("AFC_unit_{}:connect".format(self.name), self)
@@ -6333,6 +6337,24 @@ def _usb_attr(usb_dev: str, name: str) -> str:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def _usb_devices() -> List[str]:
+    """
+    What is plugged into USB, for the log when no ACE is found. An ACE that is
+    listed here without a tty has no driver.
+
+    :return List[str]: vendor:product, name and tty of each device but the hubs
+    """
+    out: List[str] = []
+    for dev in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        if _usb_attr(dev, "bDeviceClass") in ("", "09"):   # an interface, or a hub
+            continue
+        ttys = [os.path.basename(t) for t in glob.glob(dev + "/*/tty/*") + glob.glob(dev + "/*/ttyUSB*")]
+        name = _usb_attr(dev, "product")
+        out.append(" ".join([f"{_usb_attr(dev, 'idVendor')}:{_usb_attr(dev, 'idProduct')}"]
+                            + ([name] if name else []) + [f"({t})" for t in ttys]))
+    return out
 
 
 def _is_anycubic_usb(usb_dev: str) -> bool:
