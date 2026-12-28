@@ -1,6 +1,7 @@
 """A missing ACE: what the wait for it may not hold up, and what the log says."""
 
 import ast
+import contextlib
 import glob
 import os
 import pathlib
@@ -8,7 +9,7 @@ import tempfile
 import time
 import types
 import unittest
-from typing import List
+from typing import Callable, List
 from unittest import mock
 
 SOURCE = (pathlib.Path(__file__).resolve().parents[1]
@@ -19,7 +20,8 @@ def load(*names, **namespace):
     """The named functions and methods, without importing Linux-only Klippy."""
     found = [n for n in ast.walk(ast.parse(SOURCE))
              if isinstance(n, ast.FunctionDef) and n.name in names]
-    namespace.update(os=os, glob=glob, time=time, List=List)
+    namespace.update(os=os, glob=glob, time=time, contextlib=contextlib,
+                     List=List, Callable=Callable)
     exec(compile(ast.Module(body=found, type_ignores=[]), 'AFC_ACE.py', 'exec'), namespace)
     return namespace
 
@@ -68,6 +70,33 @@ class MissingAceTest(unittest.TestCase):
         found, reactor = self.wait(appears_at=1e9, uptime='500.0 1.0')
         self.assertFalse(found)
         self.assertEqual(reactor.now, 50.)
+
+    def test_both_kinds_of_usb_serial_chip_are_found(self):
+        # CH343: cdc-acm, whose tty is the interface's. CH340: ch341, a
+        # usb-serial driver, whose tty belongs to a port of the interface.
+        with tempfile.TemporaryDirectory() as tmp:
+            def device(name, tty, vendor, number='00'):
+                iface = os.path.join(tmp, name, name + ':1.0')
+                owner = iface if tty.startswith('ttyACM') else os.path.join(iface, tty)
+                os.makedirs(os.path.join(owner, 'tty', tty))
+                for path, value in ((os.path.join(tmp, name, 'idVendor'), vendor),
+                                    (os.path.join(iface, 'bInterfaceNumber'), number)):
+                    with open(path, 'w') as f:
+                        f.write(value + '\n')
+                os.symlink(owner, os.path.join(owner, 'tty', tty, 'device'))
+                os.makedirs(os.path.join(tmp, 'class'), exist_ok=True)
+                os.symlink(os.path.join(owner, 'tty', tty), os.path.join(tmp, 'class', tty))
+            device('1-1.1', 'ttyUSB0', '1a86')
+            device('1-1.3', 'ttyACM0', '1a86')
+            device('1-1.4', 'ttyUSB1', '0403')
+            device('1-1.5', 'ttyACM1', '1a86', number='02')
+            real = glob.glob
+            space = load('_sysfs_usb_ttys', '_usb_attr')
+            space['glob'] = types.SimpleNamespace(
+                glob=lambda p: real(p.replace('/sys/class/tty', os.path.join(tmp, 'class'))))
+            self.assertEqual(
+                space['_sysfs_usb_ttys'](lambda dev: space['_usb_attr'](dev, 'idVendor') == '1a86'),
+                ['/dev/ttyACM0', '/dev/ttyUSB0'])
 
     def test_the_log_names_what_is_on_usb(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6316,6 +6316,8 @@ def _sysfs_usb_ttys(matches: Callable[[str], bool]) -> List[str]:
     for tty in sorted(glob.glob("/sys/class/tty/ttyACM*") + glob.glob("/sys/class/tty/ttyUSB*")):
         with contextlib.suppress(Exception):
             iface = os.path.realpath(os.path.join(tty, "device"))
+            if os.path.basename(iface).startswith("ttyUSB"):   # a port of the interface
+                iface = os.path.dirname(iface)
             with open(os.path.join(iface, "bInterfaceNumber")) as f:
                 if int(f.read().strip(), 16) != 0:
                     continue
