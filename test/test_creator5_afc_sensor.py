@@ -455,6 +455,47 @@ class Creator5AfcSensorTest(unittest.TestCase):
         callback(extruder, 0., False)
         self.assertIs(extruder.tc_lane.need_purge, True)
 
+    def test_filament_removed_from_a_mounted_head_stays_unloaded(self):
+        # Saving asks which lane is current, and that asks on_shuttle(), which
+        # marks a mounted head with filament loaded.
+        callback = load_method('AFC_extruder.py', 'AFCExtruder',
+                               'tool_start_callback')
+        on_shuttle = load_method('AFC_extruder.py', 'AFCExtruder',
+                                 'on_shuttle', symbols={
+                                     'AFCLaneState': AFCLaneState})
+        for attached in (0, None):
+            with self.subTest(attached=attached):
+                lane = types.SimpleNamespace(
+                    _afc_prep_done=True, tool_loaded=True, need_purge=False,
+                    status=AFCLaneState.LOADED)
+
+                def unload(gcmd):
+                    lane.tool_loaded = False
+                    lane.status = AFCLaneState.NONE
+
+                def tool_load(gcmd):
+                    lane.tool_loaded = True
+
+                def load(gcmd):
+                    lane.status = AFCLaneState.LOADED
+                lane.set_tool_unloaded = lane.set_unloaded = unload
+                lane.set_tool_loaded, lane.set_loaded = tool_load, load
+                extruder = self._fresh_filament_extruder()
+                extruder.creator5_tool_index = 0
+                extruder.tc_lane = lane
+                extruder.tool_start_state = True
+                creator5 = mock.Mock()
+                creator5.attached_tool_from_pins.return_value = attached
+                extruder.printer.lookup_object.return_value = creator5
+                extruder.on_shuttle = lambda: on_shuttle(extruder)
+                extruder.afc.save_vars.side_effect = extruder.on_shuttle
+
+                callback(extruder, 0., False)
+
+                self.assertFalse(lane.tool_loaded)
+                self.assertEqual(lane.status, AFCLaneState.NONE)
+                self.assertFalse(extruder.tool_start_state)
+
     def test_on_shuttle_marks_loaded_once_mounted_with_filament_already_present(self):
         on_shuttle = load_method('AFC_extruder.py', 'AFCExtruder',
                                  'on_shuttle', symbols={

@@ -740,6 +740,10 @@ class AFCExtruder:
             if state != self.tool_start_state:
                 self.tc_lane._load_state = state
                 self.tc_lane.prep_state = state
+                if not state:
+                    # Before the lane is cleared: on_shuttle() marks a mounted
+                    # head loaded while this is set, and save_vars() asks it
+                    self.tool_start_state = False
 
                 # Check to verify that toolhead is not actively printing to trigger the auto
                 # load/unload logic.
