@@ -391,7 +391,10 @@ class MaskMesh:
             plan = self._plan
             self._plan = None
             if plan is not None:
-                args = args[:-1] + (self._expand(plan, pm, args[-1]),)
+                xy = (
+                    args[0][:2] if len(args) == 2 and ph.use_offsets else (0, 0)
+                )
+                args = args[:-1] + (self._expand(plan, pm, args[-1], xy),)
             return fc(*args)
 
         ph.finalize_callback = finalize_shim
@@ -786,7 +789,7 @@ class MaskMesh:
             if source_note:
                 self._last_run['source_note'] = source_note
 
-    def _expand(self, plan, pm, positions):
+    def _expand(self, plan, pm, positions, xy_offsets=(0, 0)):
         probed = list(positions)
         # klipper revisions differ in the container: pre-v0.13 pass probe
         # results from manual_probe — `probe_result` NAMEDTUPLES, which ARE
@@ -830,7 +833,11 @@ class MaskMesh:
         if attr_form:
             shim = [_ProbedPoint(x, y, z) for x, y, z in full]
         else:
-            shim = [[x, y, z] for x, y, z in full]
+            # The lattice is in bed coordinates. Kalico's list callback
+            # expects toolhead XY and adds the probe offsets in probe_finalize.
+            # The separate reference sample below is already in toolhead XY.
+            dx, dy = xy_offsets
+            shim = [[x - dx, y - dy, z] for x, y, z in full]
         if tail is not None:
             shim.append(tail)
         return shim
