@@ -44,15 +44,24 @@ class ClockSync:
         self.time_avg = params["#sent_time"]
         self.clock_est = (self.time_avg, self.clock_avg, self.mcu_freq)
         self.prediction_variance = (0.001 * self.mcu_freq) ** 2
-        # Enable periodic get_clock timer
+        # The C5 mainboard wraps its low word every 7.16s. Waking a
+        # secondary board can pause the host for longer, even during
+        # connect(). Ask the MCU for both words instead of guessing wraps.
+        command, response = "get_clock", "clock"
+        if (
+            self.mcu_freq == 600_000_000
+            and serial.msgparser.get_constant("MCU", "") == "gd32h737vgt6"
+        ):
+            command, response = "get_uptime", "uptime"
+            logging.info("C5 mainboard: using 64-bit MCU uptime for clock sync")
         for i in range(8):
             self.reactor.pause(self.reactor.monotonic() + 0.050)
             self.last_prediction_time = -9999.0
-            params = serial.send_with_response("get_clock", "clock")
+            params = serial.send_with_response(command, response)
             self._handle_clock(params)
-        self.get_clock_cmd = serial.get_msgparser().create_command("get_clock")
+        self.get_clock_cmd = serial.get_msgparser().create_command(command)
         self.cmd_queue = serial.alloc_command_queue()
-        serial.register_response(self._handle_clock, "clock")
+        serial.register_response(self._handle_clock, response)
         self.reactor.update_timer(self.get_clock_timer, self.reactor.NOW)
 
     def connect_file(self, serial, pace=False):
@@ -73,11 +82,17 @@ class ClockSync:
         return eventtime + 0.9839
 
     def _handle_clock(self, params):
+        if "high" in params:
+            clock = (params["high"] << 32) | params["clock"]
+            # A stale reply or a reset MCU must not rewind the clock or
+            # keep the connection alive with unusable samples.
+            if not params["#sent_time"] or clock <= self.last_clock:
+                return
+        else:
+            delta = (params["clock"] - self.last_clock) & 0xFFFFFFFF
+            clock = self.last_clock + delta
         self.queries_pending = 0
-        # Extend clock to 64bit
-        last_clock = self.last_clock
-        clock_delta = (params["clock"] - last_clock) & 0xFFFFFFFF
-        self.last_clock = clock = last_clock + clock_delta
+        self.last_clock = clock
         # Check if this is the best round-trip-time seen so far
         sent_time = params["#sent_time"]
         if not sent_time:
