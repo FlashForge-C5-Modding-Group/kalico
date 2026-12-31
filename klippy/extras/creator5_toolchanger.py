@@ -513,11 +513,6 @@ class Creator5Toolchanger:
         self.chamber_filter_switch = Creator5MiscSwitch(
             self.printer, self.gcode, 'chamber_filter',
             config.getboolean('chamber_filter_default', False))
-        # Home and lower the bed before the Chamber Wait
-        # (see _OC_CHAMBER_WAIT_PARK in printer.misc.cfg).
-        self.chamber_wait_park_switch = Creator5MiscSwitch(
-            self.printer, self.gcode, 'chamber_wait_park',
-            config.getboolean('chamber_wait_park_default', False))
         # Notify when a door is open during a print (see _OC_DOOR in
         # printer.misc.cfg).
         self.door_notify_switch = Creator5MiscSwitch(
