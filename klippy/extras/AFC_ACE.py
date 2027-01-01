@@ -21,6 +21,7 @@ import atexit
 import collections
 import contextlib
 import glob
+import itertools
 import json
 import logging
 import logging.handlers
@@ -332,7 +333,9 @@ class afcACE(afcUnit):
         # Which ACE in cable order this section is (= the firmware's get_info
         # id). Used only when serial_port: auto; harmless otherwise. Defaults to
         # 1 (the head/only unit), matching the firmware's 1-based numbering.
+        # ACE Pros and ACE 2 Pros are counted apart.
         self.ace_index = config.getint("ace_index", 1, minval=1)
+        self._check_other_units(config)
         # No ACE on USB at startup: run as if this unit weren't configured, so the
         # toolheads fall back to their standalone lanes (see _go_absent).
         self.fallback_without_ace = config.getboolean("fallback_without_ace", True)
@@ -606,6 +609,7 @@ class afcACE(afcUnit):
                                         row_name, self.cmd_SET_TEMPERATURE_FAN_TARGET,
                                         desc=self.cmd_SET_TEMPERATURE_FAN_TARGET_help)
         self.printer.register_event_handler("klippy:connect", self._list_dryer_row)
+        self.printer.register_event_handler("klippy:connect", self._make_unit_optional)
 
         try:
             from extras.temperature_ace import TemperatureACE
@@ -617,6 +621,22 @@ class afcACE(afcUnit):
         except Exception as e:
             logging.info("AFC_ACE: temperature_ace factory not registered (%s); "
                          "use [temperature_ace <name>] config sections instead", e)
+
+    def _make_unit_optional(self) -> None:
+        """
+        Let this unit's commands run without UNIT= while it is the only one.
+        With several, they name the ones to choose from.
+        """
+        for command, (key, values) in self.gcode.mux_commands.items():
+            if key != "UNIT" or self.name not in values or None in values:
+                continue
+            units = list(values)
+
+            def ask(gcmd: GCodeCommand, command=command, units=units) -> None:
+                raise gcmd.error(f"{command} needs to know which unit: "
+                                 + " or ".join(f"UNIT={unit}" for unit in units))
+
+            values[None] = values[self.name] if len(units) == 1 else ask
 
     def handle_connect(self) -> None:
         """
@@ -699,7 +719,8 @@ class afcACE(afcUnit):
         self.absent = True
         self.afc = self.printer.lookup_object('AFC')
         self.afc.absent_units[self.name] = self
-        msg = (f"{self.name}: no ACE found on USB ({self.serial_port}), running without it. "
+        vds = " or the VDS port" if getattr(self, "vds_port", None) else ""
+        msg = (f"{self.name}: no ACE found on USB{vds} ({self.serial_port}), running without it. "
                "Plug it in and restart Klipper to use it. "
                f"On USB now: {', '.join(_usb_devices()) or 'nothing'}")
         self.logger.info(msg)
@@ -2141,37 +2162,95 @@ class afcACE(afcUnit):
         return True
 
     @staticmethod
-    def _multiplex_tool_numbers(config: ConfigWrapper) -> Dict[Tuple[int, int], int]:
+    def _ace_feeds(fileconfig: Any) -> List[Dict[str, Any]]:
         """
-        T number per (ace_index, slot) across every multiplexed ACE unit's
-        `heads`: the first slot into a head takes the head's number, the rest
-        count up from T4 in ace_index then slot order.
+        Every ACE slot in the config file that feeds a head, of all units of
+        both kinds: from its [AFC_lane], or else from its unit's `heads`.
+
+        :param fileconfig: The whole file's sections.
+        :return List[Dict]: unit, slot, head, multiplex and tools (the lane's
+            own T numbers, None when it has no lane yet), in tool number
+            order: by ace_index, place in the config, and slot. An ACE Pro and
+            an ACE 2 Pro count their ace_index apart, so both can have a 1.
+        """
+        lanes: Dict[Tuple[str, str], Tuple[Optional[int], List[int]]] = {}
+        for section in fileconfig.sections():
+            if (section.startswith("AFC_lane ")
+                    and fileconfig.has_option(section, "unit")):
+                unit, _, slot = fileconfig.get(section, "unit").partition(":")
+                extruder = fileconfig.get(section, "extruder", fallback="").strip()
+                head = extruder[len("extruder"):] or "0"
+                tools = fileconfig.get(section, "map", fallback="").split(",")
+                lanes[(unit.strip(), slot.strip())] = (
+                    int(head) if extruder.startswith("extruder") and head.isdigit() else None,
+                    [int(t.strip()[1:]) for t in tools if t.strip()[1:].isdigit()])
+        feeds = []
+        for place, section in enumerate(fileconfig.sections()):
+            if section.split()[0] not in ("AFC_ACE", "AFC_ACE2"):
+                continue
+            unit = section.split()[-1]
+            order = (int(fileconfig.get(section, "ace_index", fallback="1")), place)
+            multiplex = (fileconfig.get(section, "multiplex", fallback="False").strip().lower()
+                         in ("true", "1", "yes", "on"))
+            slots = {slot: lane for (name, slot), lane in lanes.items() if name == unit}
+            for slot, head in enumerate(
+                    fileconfig.get(section, "heads", fallback="").split(","), 1):
+                if head.strip().isdigit():
+                    slots.setdefault(str(slot), (int(head), None))
+            for slot, (head, tools) in slots.items():
+                if slot.isdigit() and head is not None:
+                    feeds.append((order, int(slot), dict(
+                        unit=unit, slot=int(slot), head=head, tools=tools,
+                        multiplex=multiplex)))
+        return [feed for _, _, feed in sorted(feeds, key=lambda f: f[:2])]
+
+    def _multiplex_tool_numbers(self, config: ConfigWrapper) -> Dict[Tuple[str, int], int]:
+        """
+        T number per (unit, slot) of every slot that has no lane yet, across
+        all ACE units: the first slot into a head takes the head's number, the
+        rest count up from T4. Numbers that lanes in the config have are left
+        to them.
 
         :param config: Any config section (for the whole file's sections).
-        :return dict: (ace_index, slot) -> tool number.
+        :return dict: (unit, slot) -> tool number.
+        """
+        feeds = self._ace_feeds(config.fileconfig)
+        used = {tool for feed in feeds for tool in feed["tools"] or ()}
+        numbers = {}
+        for feed in feeds:
+            if feed["tools"] is not None:
+                continue
+            tool = feed["head"]
+            if feed["multiplex"] and tool in used:
+                tool = next(n for n in itertools.count(4) if n not in used)
+            used.add(tool)
+            numbers[(feed["unit"], feed["slot"])] = tool
+        return numbers
+
+    def _check_other_units(self, config: ConfigWrapper) -> None:
+        """
+        Refuse two ACE units that can't be told apart: the same name (both
+        ace-pro.cfg and ace-2-pro.cfg included), or the same place on USB.
+
+        :param config: This unit's config section.
         """
         fileconfig = config.fileconfig
-        feeds = []
+        kind = config.get_name().split()[0]
         for section in fileconfig.sections():
-            if (not section.split()[0] in ("AFC_ACE", "AFC_ACE2")
-                    or not fileconfig.has_option(section, "heads")
-                    or fileconfig.get(section, "multiplex", fallback="False").strip().lower()
-                    not in ("true", "1", "yes", "on")):
+            if (section == config.get_name()
+                    or section.split()[0] not in ("AFC_ACE", "AFC_ACE2")):
                 continue
-            index = int(fileconfig.get(section, "ace_index", fallback="1"))
-            for slot, head in enumerate(fileconfig.get(section, "heads").split(","), 1):
-                head = head.strip()
-                if head.isdigit():
-                    feeds.append((index, slot, int(head)))
-        numbers, heads_taken, next_tool = {}, set(), 4
-        for index, slot, head in sorted(feeds):
-            if head not in heads_taken:
-                heads_taken.add(head)
-                numbers[(index, slot)] = head
-            else:
-                numbers[(index, slot)] = next_tool
-                next_tool += 1
-        return numbers
+            if section.split()[-1] == self.name:
+                raise error(f"[{section}] and [{config.get_name()}] have the same name. Every ACE "
+                            f"needs its own, such as ACE_2, also in its lanes, hubs and sensor")
+            if (section.split()[0] == kind
+                    and self.serial_port.strip().lower() == "auto"
+                    and fileconfig.get(section, "serial_port", fallback="").strip().lower() == "auto"
+                    and not fileconfig.has_option(section, "ace_uid")
+                    and not fileconfig.has_option(config.get_name(), "ace_uid")
+                    and int(fileconfig.get(section, "ace_index", fallback="1")) == self.ace_index):
+                raise error(f"[{section}] and [{config.get_name()}] both have ace_index: "
+                            f"{self.ace_index}. Number the ACEs of one kind 1, 2, 3")
 
     def _make_slot_lanes(self, config: ConfigWrapper, heads: List[str]) -> None:
         """
@@ -2181,7 +2260,8 @@ class afcACE(afcUnit):
         A lane feeds extruder<head>. Without multiplexing a lane takes its
         head's number and a head takes one lane. With multiplexing the first
         lane into a head (by ace_index, then slot) takes the head's number and
-        every other lane counts up from T4, so heads keep T0-T3.
+        every other lane counts up from T4, so heads keep T0-T3. Slots of
+        several units only share a head with multiplexing on in all of them.
 
         :param config: This unit's config section.
         :param heads: Head (0-3) per slot, or '-' for an unused slot.
@@ -2197,8 +2277,11 @@ class afcACE(afcUnit):
                 unit, _, slot = fileconfig.get(section, "unit").partition(":")
                 if unit.strip() == self.name:
                     taken.add(slot.strip())
+        others = [feed for feed in self._ace_feeds(fileconfig) if feed["unit"] != self.name]
         dist_hub = config.getfloat("lane_dist_hub", 60.0, above=0.0)
         bowden = config.getfloat("hub_bowden_length", 900.0, above=0.0)
+        # A lane looks its unit up, and would make a second one until this is known
+        self.printer.objects[config.get_name()] = self
         used_heads = set()
         for index, head in enumerate(heads):
             slot = index + 1
@@ -2218,8 +2301,11 @@ class afcACE(afcUnit):
             used_heads.add(head_index)
             if str(slot) in taken:
                 continue
-            tool = (self._multiplex_tool_numbers(config)[(self.ace_index, slot)]
-                    if self.multiplex else head_index)
+            for other in others:
+                if other["head"] == head_index and not (self.multiplex and other["multiplex"]):
+                    raise error(f"[{config.get_name()}] heads: {other['unit']} feeds head "
+                                f"{head_index} too; turn multiplex on for both to share it")
+            tool = self._multiplex_tool_numbers(config)[(self.name, slot)]
             hub = f"AFC_hub {self.name}_hub{slot}"
             lane = f"AFC_lane {self.name}_lane{slot}"
             options = (
@@ -2669,12 +2755,14 @@ class afcACE(afcUnit):
         Let the first connect attempt after ready finish before PREP reads
         the unit. Its autodetect runs on a worker thread (run_off_reactor), so
         the reactor reaches PREP while it is still probing, and every lane
-        would read ACE NOT CONNECTED. Bounded by the autodetect's own cap; a unit
+        would read ACE NOT CONNECTED. Bounded by the autodetect's own cap, for
+        every unit as they take turns; a unit
         that is really missing still fails PREP after that first attempt, as
         before.
         """
         reactor = self.afc.reactor
-        deadline = reactor.monotonic() + AUTODETECT_WAIT_MAX + 5.0
+        units = len(self.printer.lookup_objects("AFC_ACE") + self.printer.lookup_objects("AFC_ACE2"))
+        deadline = reactor.monotonic() + (AUTODETECT_WAIT_MAX + 5.0) * max(units, 1)
         said = False
         while (getattr(self, "_first_connect_pending", False)
                and reactor.monotonic() < deadline):
@@ -6374,8 +6462,9 @@ def _ace_scan_candidates() -> List[str]:
     """
     Anycubic ACE serial devices currently present, as real tty paths.
 
-    :return List[str]: resolved tty paths, sorted by their by-id link, or by
-                       tty name from sysfs when there is no /dev/serial/by-id
+    :return List[str]: resolved tty paths, sorted by their by-id link, then those
+                       without one: two ACEs without a serial number share one
+                       link, and a printer without udev has none
     """
     out: List[str] = []
     for p in sorted(glob.glob(ACE_BYID_GLOB)):
@@ -6383,7 +6472,7 @@ def _ace_scan_candidates() -> List[str]:
             out.append(os.path.realpath(p))
         except Exception:
             out.append(p)
-    return out or _sysfs_usb_ttys(_is_anycubic_usb)
+    return out + [tty for tty in _sysfs_usb_ttys(_is_anycubic_usb) if tty not in out]
 
 
 def _ace_extract_get_info_id(buf: bytes) -> Optional[int]:
@@ -6515,7 +6604,7 @@ def run_off_reactor(reactor: Any, fn: Any, what: str = "ACE autodetect",
     :param reactor: Klipper reactor to wait on
     :param fn: blocking callable to run
     :param what: description used in the timeout error
-    :param timeout: seconds to wait for fn
+    :param timeout: seconds to wait for fn, from when it's its turn
     :return Any: fn's result
     :raises ACESerialError: when fn has not finished within timeout.
     """
@@ -6531,13 +6620,17 @@ def run_off_reactor(reactor: Any, fn: Any, what: str = "ACE autodetect",
         """
         try:
             with _ACE_AUTODETECT_LOCK:
+                box["started"] = time.monotonic()
                 box["result"] = fn()
         except BaseException as e:
             box["error"] = e
         post(lambda eventtime: completion.complete(True))
 
     threading.Thread(target=_worker, name="ace-autodetect", daemon=True).start()
-    if completion.wait(reactor.monotonic() + timeout) is None:
+    while completion.wait(reactor.monotonic() + 1.0) is None:
+        # Other units can be searching first: several ACEs take a while
+        if time.monotonic() - box.get("started", time.monotonic()) < timeout:
+            continue
         error_str = f"{what} did not finish within {timeout:.0f}s"
         raise ACESerialError(error_str)
     if "error" in box:

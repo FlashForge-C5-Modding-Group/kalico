@@ -888,7 +888,7 @@ class AFCLane:
         try:
             unit_cfg = next(
                 config.getsection(s) for s in config.fileconfig.sections()
-                if self.unit in s
+                if s.split()[-1] == self.unit
                 and s.startswith("AFC_")
                 and not any(x in s for x in INVALID_UNIT_NAMES))
             self.unit_obj: afcUnit = self.printer.load_object(config, unit_cfg.get_name())

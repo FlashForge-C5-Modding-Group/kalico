@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
 
 from extras.AFC_ACE import (
     afcACE, ACEConnection, ACESerialError, ACETimeoutError, REQUEST_TIMEOUT,
-    _ACE_CLAIMED_PORTS, _sysfs_usb_ttys, _usb_attr, debug_enabled,
+    _ACE_CLAIMED_PORTS, _sysfs_usb_ttys, _usb_attr, debug_enabled, run_off_reactor,
 )
 from extras.AFC_ACE2_flash import ACE2Flash
 from extras.AFC_ACE2_autodry import ACE2AutoDry
@@ -774,12 +774,18 @@ def decode_frames(buffer: bytearray,
 # Like V1's autodetect with a V2 probe. ace_index orders units by USB topology
 # (cable order); the STM32 UID confirms an ACE 2 and allows pinning via ace_uid.
 # Only unclaimed ports are probed.
+# On a Creator 5 an ACE 2 can also be wired to the VDS dryer's socket, a UART of
+# the printer's board at the same 230400 baud. Nothing says what is on a UART, so
+# it's asked, and only when USB has too few. It counts after the ones on USB.
+VDS_PORT = "/dev/ttyS3"
 ACE2_BYID_GLOB = "/dev/serial/by-id/*1a86_USB_Single_Serial*-if00"
 def _ace2_scan_candidates() -> List[str]:
     """
     CH34x serial devices currently present, as real tty paths.
 
-    :return List[str]: resolved tty paths, sorted by their by-id link
+    :return List[str]: resolved tty paths, sorted by their by-id link, then
+                       ACE 2 chips without one (two with the same serial
+                       number share one link)
     """
     out: List[str] = []
     for p in sorted(glob.glob(ACE2_BYID_GLOB)):
@@ -787,19 +793,44 @@ def _ace2_scan_candidates() -> List[str]:
             out.append(os.path.realpath(p))
         except Exception:
             out.append(p)
-    # No udev (no /dev/serial): find CH34x ttys (USB vendor 1a86) through sysfs
-    return out or _sysfs_usb_ttys(lambda usb_dev: _usb_attr(usb_dev, "idVendor") == "1a86")
+    # No udev (no /dev/serial): any CH34x tty (USB vendor 1a86) through sysfs
+    return out + [tty for tty in _sysfs_usb_ttys(
+        lambda usb_dev: _usb_attr(usb_dev, "idVendor") == "1a86"
+        and (not out or "Single Serial" in _usb_attr(usb_dev, "product"))) if tty not in out]
+
+def _vds_port(fileconfig: Any) -> Optional[str]:
+    """
+    The Creator 5's VDS port, if an ACE 2 could be on it: Klipper runs on the
+    printer's own board (its MCUs are on the UARTs beside it) and nothing in
+    the config uses the port, such as the VDS dryer.
+
+    :param fileconfig: the whole file's sections
+    :return Optional[str]: the port, or None
+    """
+    used = [fileconfig.get(section, option).strip()
+            for section in fileconfig.sections() for option in ("serial", "serial_port")
+            if fileconfig.has_option(section, option)]
+    if ("/dev/ttyS5" not in used or VDS_PORT in used
+        or fileconfig.has_section("creator5_dryer")
+        or not os.path.exists(VDS_PORT)):
+        return None
+    return VDS_PORT
 
 def _ace2_topology_key(real_tty: str) -> str:
     """
     Stable USB-topology sort key so 'cable order' is consistent across
     reboots: the /dev/serial/by-path link for this tty, with digit runs
     zero-padded so 2.10 sorts after 2.2 rather than lexically before it.
+    Without udev it's the USB port in sysfs: ttyACM numbers go by which ACE
+    started first, and would swap two of them between boots. The VDS port is
+    last.
 
     :param real_tty: resolved tty path of the device
     :return str: the sort key
     """
     import re
+    if real_tty == VDS_PORT:
+        return "~"
     bypath = ""
     try:
         for p in glob.glob("/dev/serial/by-path/*"):
@@ -809,7 +840,9 @@ def _ace2_topology_key(real_tty: str) -> str:
                     break
     except Exception:
         pass
-    return re.sub(r"\d+", lambda m: m.group().zfill(6), bypath or real_tty)
+    port = bypath or os.path.realpath(
+        os.path.join("/sys/class/tty", os.path.basename(real_tty), "device"))
+    return re.sub(r"\d+", lambda m: m.group().zfill(6), port)
 
 def _ace2_extract_uid(buf: bytearray) -> Optional[Tuple[int, int, int]]:
     """
@@ -882,7 +915,8 @@ def probe_ace2_uid(port: str, baud: int, timeout: float = 1.5) -> Optional[Tuple
                 ser.close()
 
 def resolve_ace2_port(ace_index: int, baud: int, ace_uid: Optional[Tuple[int, int, int]] = None,
-                      settle: float = 6.0, logger: Optional[Any] = None) -> Optional[str]:
+                      settle: float = 6.0, logger: Optional[Any] = None,
+                     vds_port: Optional[str] = None) -> Optional[str]:
     """
     The tty for the ACE 2 this section wants. Probes CH34x devices over a
     settle window (rides the watchdog re-enumeration). With ace_uid, binds to
@@ -898,6 +932,7 @@ def resolve_ace2_port(ace_index: int, baud: int, ace_uid: Optional[Tuple[int, in
     :param ace_uid: optional UID to bind to instead of ace_index
     :param settle: seconds to keep rescanning for devices
     :param logger: optional logger for each discovered unit
+    :param vds_port: UART to ask as well when the unit isn't on USB
     :return Optional[str]: the port, or None if no matching unit was found
     """
     deadline = time.time() + max(settle, 0.5)
@@ -920,6 +955,14 @@ def resolve_ace2_port(ace_index: int, baud: int, ace_uid: Optional[Tuple[int, in
         if time.time() >= deadline:
             break
         time.sleep(0.5)
+    on_usb = set(found) | {p for p in _ace2_scan_candidates() if p in _ACE_CLAIMED_PORTS}
+    if (vds_port and vds_port not in _ACE_CLAIMED_PORTS
+        and (ace_uid is not None or len(on_usb) < ace_index)):
+        uid = probe_ace2_uid(vds_port, baud)
+        if uid is not None:
+            found[vds_port] = uid
+            if logger is not None:
+                logger.info(f"ACE2 autodetect: {vds_port} (VDS port) -> uid {uid}")
     if ace_uid is not None:
         return next((p for p, u in found.items() if u == tuple(ace_uid)), None)
     # A currently-claimed candidate is a known-real ACE2 (claiming only ever
@@ -946,6 +989,9 @@ class ACE2Connection(ACEConnection):
     # UID bound on the first successful resolve, so a later reconnect can
     # still validate the cached port even when no ace_uid is configured.
     _bound_uid: Optional[Tuple[int, int, int]] = None
+    # Another ACE 2 is configured, whose box a reconnect could take
+    shares_usb = False
+    vds_port: Optional[str] = None
 
     def _resolve_connect_port(self, logger: Optional[Any] = None) -> str:
         """
@@ -968,12 +1014,17 @@ class ACE2Connection(ACEConnection):
                     and uid == tuple(want)):
                     self._bound_uid = uid
                     return self._resolved_port
-        port = resolve_ace2_port(self._ace_index, self._baud_rate, ace_uid=self._ace_uid,
-                                 logger=logger or self._logger)
+        # With several, keep to the box it had: while another one is unplugged
+        # or still starting, this place in cable order can be someone else's
+        uid = self._ace_uid or (self._bound_uid if self.shares_usb else None)
+        port = resolve_ace2_port(self._ace_index, self._baud_rate, ace_uid=uid,
+                                 logger=logger or self._logger, vds_port=self.vds_port)
         if port is None:
             error_str = (f"ACE2 autodetect: no unit found for ace_index " f"{self._ace_index}"
-                         + (f" / ace_uid {self._ace_uid}" if self._ace_uid else "")
-                         + " (serial_port: auto). Is it plugged in / powered?")
+                         + (f" / ace_uid {uid}" if uid else "")
+                         + " (serial_port: auto). Is it plugged in / powered?"
+                         + (" If you swapped the box, restart Klipper."
+                            if uid and not self._ace_uid else ""))
             raise ACESerialError(error_str)
         # _bound_uid gets (re)set from this port's own discover_device reply
         # in _pre_info_handshake once connected, not probed again here, so
@@ -1240,6 +1291,7 @@ class afcACE2(afcACE):
                 raise config.error(error_str)
             uid1, uid2, uid3 = nums
             self.ace_uid = (uid1, uid2, uid3)
+        self.vds_port = _vds_port(config.fileconfig)
         # ACE 2 Pro V2 serial runs at 230400 baud (the V1 ACE default is 115200)
         self.baud_rate = config.getint("baud_rate", 230400)
         # Encoder feed-check (V2 SET_FEED_CHECK): at feed_error_length mm the
@@ -1481,6 +1533,26 @@ class afcACE2(afcACE):
         """
         return _ace2_scan_candidates()
 
+    def _ace_hardware_present(self) -> bool:
+        """
+        The same, and with too few on USB whether one answers on the VDS port.
+        Asked off the reactor, as it takes a second or so without one.
+
+        :return bool: True when this unit's ACE is there
+        """
+        if super()._ace_hardware_present():
+            return True
+        if (self.vds_port is None or self.serial_port.strip().lower() != "auto"
+            or len(self._scan_ace_candidates()) + 1 < self.ace_index):
+            return False
+        try:
+            return run_off_reactor(
+                self.printer.get_reactor(), lambda: probe_ace2_uid(self.vds_port, self.baud_rate),
+                what="ACE2 check of the VDS port") is not None
+        except ACESerialError as e:
+            self.logger.info(f"ACE {self.name}: {e}")
+            return False
+
     def _make_connection(self, reactor: Reactor, serial_port: str, logger: logging.Logger,
                          baud_rate: int) -> ACE2Connection:
         """
@@ -1492,9 +1564,12 @@ class afcACE2(afcACE):
         :param baud_rate: Serial baud rate.
         :return ACE2Connection: A configured :class:`ACE2Connection` instance.
         """
-        return ACE2Connection(reactor=reactor, serial_port=serial_port, logger=logger,
-                              baud_rate=baud_rate, ace_index=self.ace_index, ace_uid=self.ace_uid,
-                              debug=self.debug)
+        ace = ACE2Connection(reactor=reactor, serial_port=serial_port, logger=logger,
+                             baud_rate=baud_rate, ace_index=self.ace_index, ace_uid=self.ace_uid,
+                             debug=self.debug)
+        ace.vds_port = self.vds_port
+        ace.shares_usb = len(self.printer.lookup_objects("AFC_ACE2")) > 1
+        return ace
 
     def _reader_sibling_slot(self, slot: int) -> Optional[int]:
         """

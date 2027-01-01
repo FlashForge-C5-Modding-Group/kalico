@@ -25,7 +25,8 @@ head swap. Nothing changes unless `multiplex` is on.
 
 ## Setup
 
-Give each ACE unit its `ace_index`, turn `multiplex` on, and list in `heads`
+Give each ACE unit its `ace_index` (ACE Pros and ACE 2 Pros are counted apart,
+so both can have a 1), turn `multiplex` on, and list in `heads`
 which head (tool 0-3) each of its four slots feeds, `-` for an unused slot.
 Several units can feed the same head:
 
@@ -52,7 +53,7 @@ it, so existing lanes and their settings stay as they are.
 
 **Tool numbers.** The heads keep T0-T3, so a head with no ACE lane still works
 as its own tool. With multiplexing the first lane into a head (by `ace_index`,
-then slot) takes that head's number, and every other lane counts up from T4 in
+then place in the config, then slot) takes that head's number, and every other lane counts up from T4 in
 the same order. One ACE with all four slots into T0's head gives T0, T4, T5 and
 T6. Without multiplexing a lane takes its head's number and a head takes only
 one slot. Lanes written in the config keep their own `map`: give them numbers
