@@ -287,6 +287,46 @@ class Creator5AfcSensorTest(unittest.TestCase):
         self.assertFalse(get_td1_present.fget(afc))
         afc.moonraker.check_for_td1.assert_not_called()
 
+    def test_ace_loads_over_the_bucket(self):
+        tool_load = load_method('AFC.py', 'afc', 'TOOL_LOAD',
+                                {'State': mock.Mock(),
+                                 'AFCLaneState': mock.Mock()})
+        bucket = mock.call('C5_MOVE_TO_PURGE_BUCKET', gcmd='gcmd')
+
+        def load(mounted=True, paused=False, standalone=False,
+                 in_toolchange=False, creator5=0):
+            afc, lane = mock.MagicMock(), mock.MagicMock()
+            order = mock.Mock()
+            order.attach_mock(lane.tool_swap, 'swap')
+            order.attach_mock(afc.run_script, 'run')
+            order.attach_mock(afc.load_sequence, 'load')
+            lane.custom_load_cmd = None
+            lane.extruder_obj.creator5_tool_index = creator5
+            lane.extruder_obj.is_standalone.return_value = standalone
+            lane.extruder_obj.th_extruder_name = 'extruder'
+            lane.extruder_obj.lane_loaded = None
+            lane.hub_obj.state = False
+            afc.verify_macro_positions.return_value = ''
+            afc._check_bypass.return_value = False
+            afc.in_toolchange = in_toolchange
+            afc.function.is_paused.return_value = paused
+            afc.function.get_current_extruder.return_value = (
+                'extruder' if mounted else None)
+            afc.load_sequence.return_value = False
+            tool_load(afc, lane, gcmd='gcmd')
+            self.assertEqual(order.mock_calls[-1][0], 'load')
+            return [call[0] for call in order.mock_calls[:-1]], (
+                bucket in afc.run_script.mock_calls)
+
+        self.assertEqual(load(), (['run'], True))
+        self.assertEqual(load(mounted=False), (['swap', 'run'], True))
+        self.assertEqual(load(mounted=False, paused=True),
+                         (['swap', 'run'], True))
+        self.assertEqual(load(paused=True), ([], False))
+        self.assertEqual(load(in_toolchange=True), ([], False))
+        self.assertEqual(load(standalone=True), ([], False))
+        self.assertEqual(load(creator5=None), ([], False))
+
     def test_unused_weight_timer_is_not_started_for_standalone_tools(self):
         enable = load_method('AFC_lane.py', 'AFCLane',
                              'enable_weight_timer')

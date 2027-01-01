@@ -1924,8 +1924,19 @@ class afc:
         self.function.check_absolute_mode("TOOL_LOAD")
 
         # If the current extruder is not the one associated with the lane, switch to it.
-        if self.function.get_current_extruder() != cur_lane.extruder_obj.th_extruder_name:
+        swapped = self.function.get_current_extruder() != cur_lane.extruder_obj.th_extruder_name
+        if swapped:
             cur_lane.tool_swap(gcmd=gcmd)
+
+        # A Creator 5 head fed by a unit (ACE) heats and pushes filament to the nozzle from here
+        # on: over the bucket, not wherever it is. A multiplex change is there already. A paused
+        # head that stays mounted was parked there by PAUSE, or left in place on purpose (X/Y
+        # not trusted). A head that is its own lane loads with C5_LOAD_FILAMENT.
+        if (cur_lane.extruder_obj.creator5_tool_index is not None
+            and not cur_lane.extruder_obj.is_standalone()
+            and not self.in_toolchange
+            and (swapped or not self.function.is_paused())):
+            self.run_script('C5_MOVE_TO_PURGE_BUCKET', gcmd=gcmd)
 
         # After a tool swap the newly active extruder may already have a different lane
         # loaded (e.g. after a restart). Unload it before attempting to load the new lane.
