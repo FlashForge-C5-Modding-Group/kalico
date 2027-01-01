@@ -1029,6 +1029,17 @@ class Creator5OffsetTests(unittest.TestCase):
         ])
         board._pause_ms.assert_any_call(1800)
 
+    def test_picking_up_the_last_docked_head_resumes_its_afc_lane(self):
+        for active, resumed in (('extruder1', 1), ('extruder', 0)):
+            with self.subTest(active=active):
+                board = self._changing_board(False)
+                objects = board.printer.lookup_object.return_value
+                objects.get_extruder.return_value.get_name.return_value = active
+                resume = objects.function.handle_activate_extruder_cb
+                resume.reset_mock()
+                board._pickup(GCmd(), 1)
+                self.assertEqual(resume.call_count, resumed)
+
     def _changing_board(self, gentle, speed_factor=1.):
         board = self.board
         board.clear_travel_speed = 600.

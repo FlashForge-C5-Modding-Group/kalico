@@ -2222,7 +2222,15 @@ class Creator5Toolchanger:
                 self._mark('grab verified')
                 break
         extruder = 'extruder' if tool == 0 else 'extruder%d' % tool
+        same = self.printer.lookup_object(
+            'toolhead').get_extruder().get_name() == extruder
         self._run('ACTIVATE_EXTRUDER EXTRUDER=%s' % extruder)
+        afc = self.printer.lookup_object('AFC', None)
+        if same and afc is not None:
+            # The head that was docked last: Klipper has nothing to activate
+            # and sends no event, but docking stopped its lane in AFC, which
+            # would count none of the filament printed from here on.
+            afc.function.handle_activate_extruder_cb()
         self._restore_pressure_advance(extruder)
         # A pullback longer than the dock-to-approach_x distance already
         # ends inboard of it; moving "out" to approach_x would step back
