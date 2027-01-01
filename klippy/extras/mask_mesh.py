@@ -130,6 +130,7 @@ class MaskMesh:
         # per-run state
         self._polygons = []
         self._prime_polygons = []
+        self._areas = None      # (path, area, start, tower) of layer 1
         self._adaptive = False
         self._adaptive_requested = False
         self._scan_method = False
@@ -149,6 +150,9 @@ class MaskMesh:
         self.gcode.register_command(
             'MASKMESH_STATUS', self.cmd_MASKMESH_STATUS,
             desc="report mask_mesh hook state and warranty status")
+        self.gcode.register_command(
+            'FIRST_LAYER_AREA', self.cmd_FIRST_LAYER_AREA,
+            desc="read where the first layer of the loaded file prints")
 
     # ------------------------------------------------------------------
 
@@ -183,7 +187,23 @@ class MaskMesh:
                 # mode that fell back reports what RAN, never the config;
                 # no object rule at all = 'none')
                 'source': run.get('source', 'none'),
-                'source_note': run.get('source_note')}
+                'source_note': run.get('source_note'),
+                # [min x, min y, max x, max y] of all that the file's
+                # first layer prints and [x, y, z] where it begins, once
+                # something has read it
+                'first_layer_area': self._areas and self._areas[1],
+                'first_layer_start': self._areas and self._areas[2]}
+
+    def cmd_FIRST_LAYER_AREA(self, gcmd):
+        # brims, supports and skirts reach outside the objects' outlines:
+        # LINE_PURGE reads first_layer_area to stay clear of them, and
+        # SMART_PARK waits over first_layer_start
+        self._first_layer_areas()
+        area = self._areas and self._areas[1]
+        gcmd.respond_info(
+            "First layer: X%.1f to X%.1f, Y%.1f to Y%.1f"
+            % (area[0], area[2], area[1], area[3]) if area else
+            "First layer: not known for this file")
 
     def cmd_MASKMESH_SET(self, gcmd):
         raw = gcmd.get('POLYGONS', '[]')
@@ -428,32 +448,41 @@ class MaskMesh:
 
     def _handle_reset_file(self):
         self._prime_polygons = []
+        self._areas = None
 
-    def _prime_tower_polygons(self):
+    def _first_layer_areas(self):
+        """Where the loaded file's first layer prints and its prime tower's
+        polygon, kept in _areas: read once per print."""
         if fl is None:
-            return []
+            return
         vsd = self.printer.lookup_object('virtual_sdcard', None)
         if vsd is None:
-            return []
+            return
         try:
             when = self.printer.get_reactor().monotonic()
             path = vsd.get_status(when).get('file_path')
         except Exception as exc:
-            logging.info("mask_mesh: prime tower status unreadable (%s)"
-                         % exc)
-            return []
+            logging.info("mask_mesh: print file unreadable (%s)" % exc)
+            return
+        if self._areas is not None and self._areas[0] == path:
+            return
+        self._areas = None
         if not path:
-            return []
+            return
         try:
-            poly = fl.parse_prime_tower(str(path),
-                                        tick=self._yield_tick())
+            areas = fl.parse_areas(str(path), tick=self._yield_tick())
         except fl.FirstLayerError as exc:
-            logging.info("mask_mesh: prime tower skipped: %s" % exc)
-            return []
+            logging.info("mask_mesh: first layer skipped: %s" % exc)
+            return
         except Exception as exc:
-            logging.info("mask_mesh: prime tower parse aborted (%s)" % exc)
-            return []
-        if poly is None:
+            logging.info("mask_mesh: first layer parse aborted (%s)" % exc)
+            return
+        self._areas = (path,) + areas
+
+    def _prime_tower_polygons(self):
+        self._first_layer_areas()
+        poly = self._areas and self._areas[3]
+        if not poly:
             return []
         xs = [p[0] for p in poly]
         ys = [p[1] for p in poly]

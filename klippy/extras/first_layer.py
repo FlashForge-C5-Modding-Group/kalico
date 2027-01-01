@@ -123,8 +123,11 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
     EXCLUDE_OBJECT_START names seen in the captured layer-1 window
     (used by the klippy caller to detect by-object/sequential prints,
     where this one contiguous region covers only the first object),
-    and `prime_tower_bbox` = (min_x, min_y, max_x, max_y) of layer-1
-    prime tower/brim extrusion (None when the file has no prime tower).
+    `bbox` = (min_x, min_y, max_x, max_y) of all layer-1 extrusion
+    (brims, skirts and supports too; None without any),
+    `start` = (x, y, z) where the first of it begins (or None), and
+    `prime_tower_bbox` = the same of the prime tower and its brim
+    (None when the file has no prime tower).
 
     Raises FirstLayerError on unreadable files, files with no layer
     marker at all, and arcs whose geometry is ambiguous (R-without-IJ,
@@ -148,6 +151,9 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
     in_brim = False          # inside WIPE_TOWER_BRIM block
     in_wipe = False          # inside toolchange WIPE_TOWER block
     tower_bbox = None        # layer-1 prime tower extrusion bounds
+    bbox = None              # all layer-1 extrusion bounds
+    start = None             # where the first of it begins
+    z = 0.0
     n_lines = 0
     tick = _pacer(tick)
     try:
@@ -170,7 +176,7 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
                     # is discarded.
                     if started or marker_seen:
                         return _finish(segs, pre, define_seen, stats,
-                                       starts, tower_bbox)
+                                       starts, tower_bbox, bbox, start)
                     marker_seen = True
                     in_prime_type = False
                     in_brim = False
@@ -186,6 +192,7 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
                     if not define_seen:
                         define_seen = True
                         pre.clear()          # purge after marker: dropped
+                        bbox = start = None
                     continue
                 if s[0] in ";#":
                     if marker_seen:
@@ -228,6 +235,8 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
                 if cmd not in ("G0", "G1", "G2", "G3"):
                     continue
                 fl = _fields(parts)
+                if "Z" in fl:
+                    z = z + fl["Z"] if rel_xy else fl["Z"]
                 # Omitted axes HOLD position (G91: zero delta).
                 px = fl.get("X")
                 py = fl.get("Y")
@@ -271,8 +280,11 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
                         started = True
                         if collect_segments:
                             (segs if define_seen else pre).extend(arc_segs)
-                        if tower_active:
-                            for seg in arc_segs:
+                        if start is None and arc_segs:
+                            start = arc_segs[0][:2] + (z,)
+                        for seg in arc_segs:
+                            bbox = _bbox_add(bbox, seg)
+                            if tower_active:
                                 tower_bbox = _bbox_add(tower_bbox, seg)
                     if "E" in fl and not rel_e:
                         e_abs = fl["E"]
@@ -291,6 +303,9 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
                     if collect_segments:
                         (segs if define_seen else pre).append(
                             (x, y, nx, ny))
+                    bbox = _bbox_add(bbox, (x, y, nx, ny))
+                    if start is None:
+                        start = (x, y, z)
                     if tower_active:
                         tower_bbox = _bbox_add(tower_bbox,
                                                (x, y, nx, ny))
@@ -300,7 +315,8 @@ def parse_first_layer(path, tick=None, stats=None, collect_segments=True,
     if not marker_seen:
         raise FirstLayerError(
             "no layer marker found — cannot establish layer-1 boundary")
-    return _finish(segs, pre, define_seen, stats, starts, tower_bbox)
+    return _finish(segs, pre, define_seen, stats, starts, tower_bbox, bbox,
+                   start)
 
 
 def _bbox_add(bbox, seg):
@@ -311,35 +327,42 @@ def _bbox_add(bbox, seg):
             max(bbox[2], x0, x1), max(bbox[3], y0, y1))
 
 
-def parse_prime_tower(path, tick=None):
-    """Bounding-box polygon of the layer-1 prime tower/brim, or None.
+def parse_areas(path, tick=None):
+    """(area, start, tower) of layer 1: the bounds of everything it
+    prints, as (min_x, min_y, max_x, max_y), the (x, y, z) where that
+    begins, and the bounding-box polygon of its prime tower/brim. Each
+    is None when there is none.
 
-    Extrusions under ;TYPE:Prime tower and WIPE_TOWER_BRIM count;
-    toolchange wipe moves between WIPE_TOWER_START/END do not (they are
-    nozzle-purge lines outside the tower footprint).
+    For the tower, extrusions under ;TYPE:Prime tower and
+    WIPE_TOWER_BRIM count; toolchange wipe moves between
+    WIPE_TOWER_START/END do not (they are nozzle-purge lines outside
+    the tower footprint).
     """
     stats = {}
     parse_first_layer(path, tick=tick, stats=stats,
                       collect_segments=False, lenient_arcs=True)
-    bbox = stats.get("prime_tower_bbox")
-    if bbox is None:
-        return None
-    min_x, min_y, max_x, max_y = bbox
+    area, start = stats["bbox"], stats["start"]
+    tower = stats["prime_tower_bbox"]
+    if tower is None:
+        return area, start, None
+    min_x, min_y, max_x, max_y = tower
     if (max_x - min_x <= FIRST_LAYER_END_EPS
             or max_y - min_y <= FIRST_LAYER_END_EPS):
-        return None
-    return [[min_x, min_y], [max_x, min_y],
-            [max_x, max_y], [min_x, max_y]]
+        return area, start, None
+    return area, start, [[min_x, min_y], [max_x, min_y],
+                         [max_x, max_y], [min_x, max_y]]
 
 
 def _finish(segs, pre, define_seen, stats=None, starts=None,
-            tower_bbox=None):
+            tower_bbox=None, bbox=None, start=None):
     """A file that never emits EXCLUDE_OBJECT_DEFINE has no purge
     boundary to draw — its whole layer-1 extrusion stands as contact
     candidates (nothing to filter against)."""
     if stats is not None:
         stats["starts"] = frozenset(starts or ())
         stats["prime_tower_bbox"] = tower_bbox
+        stats["bbox"] = bbox
+        stats["start"] = start
     return segs if define_seen else pre
 
 
