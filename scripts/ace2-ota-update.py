@@ -458,6 +458,10 @@ def load_firmware(path: str, version: str,
         image_data, source = result
         print(f"[firmware] Extracted from CPIO .swu: '{source}'  ({len(image_data)} bytes)")
 
+    # The older ACE Pro's firmware has its JSON commands in it, this one's has none
+    if b'iap_upgrade' in image_data:
+        raise ValueError("This is firmware for the older ACE Pro, not for an ACE 2 Pro.")
+
     image_crc = crc16_kermit(image_data)
     print(f"[firmware] {len(image_data)} bytes  CRC16/Kermit=0x{image_crc:04X}  version={version}")
     return FirmwareImage(image_data, version, image_crc)

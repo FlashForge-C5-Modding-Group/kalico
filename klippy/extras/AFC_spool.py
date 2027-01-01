@@ -1568,6 +1568,9 @@ class AFCSpool:
             # Only a current, validated assignment may become the active Spoolman spool
             if self.set_spoolID(cur_lane, SpoolID, gcmd=gcmd):
                 self._update_active_spool_if_current(cur_lane)
+                remember = getattr(cur_lane.unit_obj, "remember_tag_spool", None)
+                if remember is not None:
+                    remember(cur_lane)  # an ACE knows the spool by its tag from now on
 
     def _update_active_spool_if_current(self, cur_lane: AFCLane) -> None:
         """

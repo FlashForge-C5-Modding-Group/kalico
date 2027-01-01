@@ -3,17 +3,19 @@
 import importlib.util
 import os
 import pathlib
-import sys
 import tempfile
 import textwrap
 import time
 import types
 import unittest
 
-_PATH = pathlib.Path(__file__).resolve().parents[1] / 'klippy' / 'extras' / 'AFC_ACE2_flash.py'
-_SPEC = importlib.util.spec_from_file_location('AFC_ACE2_flash', _PATH)
+_PATH = pathlib.Path(__file__).resolve().parents[1] / 'klippy' / 'extras' / 'AFC_ACE_flash.py'
+_SPEC = importlib.util.spec_from_file_location('AFC_ACE_flash', _PATH)
 flash = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(flash)
+
+
+ACE_PRO_IMAGE = b'\0' * 32 + b'iap_upgrade' + b'\0' * 21
 
 
 class CommandError(Exception):
@@ -86,6 +88,7 @@ class FlashTests(unittest.TestCase):
         unit = types.SimpleNamespace(
             printer=printer, name='ACE_1', serial_port='auto', _ace=self.conn,
             gcode=types.SimpleNamespace(respond_info=self.console.append))
+        self.unit = unit
         self.flasher = flash.ACE2Flash(unit)
 
     def fake_updater(self, code):
@@ -99,13 +102,11 @@ class FlashTests(unittest.TestCase):
             print("[done] Flash complete")
             sys.exit(%d)
         ''' % code))
-        self._updater = flash.UPDATER
-        flash.UPDATER = str(script)
-        self.addCleanup(setattr, flash, 'UPDATER', self._updater)
+        self.flasher.UPDATER = str(script)
 
-    def run_flash(self, **params):
+    def run_flash(self, image=b'\0' * 64, **params):
         self.folder.mkdir(exist_ok=True)
-        (self.folder / 'fw.bin').write_bytes(b'\0' * 64)
+        (self.folder / 'fw.bin').write_bytes(image)
         gcmd = GCmd(FILE='fw.bin', **params)
         self.flasher.cmd(gcmd)
         deadline = time.time() + 20
@@ -135,6 +136,23 @@ class FlashTests(unittest.TestCase):
         self.assertIn('flash FAILED (updater exit 1)', self.console[-1])
         self.assertEqual(self.conn.events[-1], ('reconnect', True))
 
+    def test_ace_pro_has_its_own_updater(self):
+        self.assertTrue(os.path.isfile(flash.ACEFlash.UPDATER))
+        self.assertTrue(os.path.isfile(flash.ACE2Flash.UPDATER))
+        self.flasher = flash.ACEFlash(self.unit)
+        self.fake_updater(1)
+        self.run_flash(image=ACE_PRO_IMAGE, FORCE='1')
+        args = next(m for m in self.console if m.startswith('args '))
+        self.assertTrue(args.endswith('fw.bin --version 1.3.863 --yes'), args)
+        self.assertNotIn('FORCE', self.console[-1])
+
+    def test_firmware_of_the_other_kind_never_reaches_the_port(self):
+        for kind, image in ((flash.ACE2Flash, ACE_PRO_IMAGE), (flash.ACEFlash, b'\0' * 64)):
+            self.flasher = kind(self.unit)
+            with self.assertRaisesRegex(CommandError, 'is not for this ACE'):
+                self.run_flash(image=image)
+        self.assertEqual(self.conn.events, [])
+
     def test_refuses_during_a_print(self):
         self.state = 'paused'
         with self.assertRaises(CommandError):
@@ -145,10 +163,11 @@ class FlashTests(unittest.TestCase):
         self.folder.mkdir()
         (self.folder / 'fw.bin').write_bytes(b'\0')
         (self.folder / 'notes.txt').write_text('x')
-        self.assertEqual(flash.resolve_firmware(str(self.folder), 'fw.bin'),
+        both = ('.bin', '.swu')
+        self.assertEqual(flash.resolve_firmware(str(self.folder), 'fw.bin', both),
                          os.path.join(str(self.folder), 'fw.bin'))
         for name in ('../printer.cfg', 'sub/fw.bin', 'notes.txt', 'missing.bin', '..', ''):
-            self.assertIsNone(flash.resolve_firmware(str(self.folder), name), name)
+            self.assertIsNone(flash.resolve_firmware(str(self.folder), name, both), name)
 
     def test_listing_creates_the_folder_and_shows_firmware(self):
         gcmd = GCmd()

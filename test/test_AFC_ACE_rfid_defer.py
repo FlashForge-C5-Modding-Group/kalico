@@ -7,17 +7,31 @@ full Klipper extras stack, mirroring test_AFC_ACE_tag.py.
 from __future__ import annotations
 
 import ast
+import importlib
+import os
 import pathlib
 import re
+import sys
 import types
 import unittest
 from typing import Any, Callable, Dict, Optional, Tuple
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'klippy' / 'extras'))
+with mock.patch.dict(sys.modules, {'klippy': types.ModuleType('klippy'),
+                                   'klippy.extras': types.ModuleType('klippy.extras'),
+                                   'klippy.extras.latest_file_writer':
+                                       importlib.import_module('latest_file_writer')}):
+    tag_spools = importlib.import_module('AFC_ACE_tag_spools')
 
 _SOURCE = pathlib.Path(__file__).resolve().parents[1] / 'klippy' / 'extras' / 'AFC_ACE.py'
 _HELPER_NAMES = {'_BRAND_SKUS', 'TAG_NOZZLE_RANGE', 'TAG_BED_RANGE', 'rgb_array_to_hex',
                  'tag_brand', '_tag_temp', 'apply_filament_defaults'}
 _METHOD_NAMES = {'_defer_factory_rfid', '_refresh_slot_inventory', '_store_slot_rfid',
-                 '_clear_slot_inventory', '_watch_slot_tag', 'on_filament_insert'}
+                 '_clear_slot_inventory', '_watch_slot_tag', 'on_filament_insert',
+                 '_tag_state', '_slot_uid', '_tag_spools', '_apply_tag_spool',
+                 'remember_tag_spool', '_shared_rfid_ambiguous', '_read_slot_tag',
+                 'cmd_AFC_ACE_RFID_RESCAN'}
 
 
 def _load():
@@ -41,7 +55,8 @@ def _load():
     namespace = {
         'Any': Any, 'Callable': Callable, 'Dict': Dict, 'Optional': Optional,
         'Tuple': Tuple, 're': re, 'MODE_DIRECT': 'direct', 'AFCLane': Any,
-        'AFCGcmd': Any,
+        'AFCGcmd': Any, 'os': os, 'chip_uid': tag_spools.chip_uid,
+        'TagSpools': tag_spools.TagSpools,
     }
 
     class Base:
@@ -172,12 +187,17 @@ class Spool:
     def set_spoolID(self, lane, spool_id, gcmd=None):
         lane.spool_id = spool_id
 
+    def _update_active_spool_if_current(self, lane):
+        pass
+
 
 class Afc:
     def __init__(self):
         self.default_material_type = 'PLA'
         self.default_color = None
         self.save_vars_calls = 0
+        self.spoolman = None
+        self.lanes = {}
         self.spool = Spool(self)
 
     def save_vars(self):
@@ -207,6 +227,7 @@ def make_unit(skip_factory_autostage=False, **values):
         unit.skip_factory_autostage = skip_factory_autostage
     unit.SLOTS_PER_UNIT = 4
     unit.TAG_WATCH_S = 4.0
+    unit.RESCAN_RECOGNIZE_S = 5.0
     unit.TAG_WATCH_INTERVAL_S = 1.0
     unit._slot_inventory = [{} for _ in range(4)]
     unit._slot_map = {'lane0': 0}

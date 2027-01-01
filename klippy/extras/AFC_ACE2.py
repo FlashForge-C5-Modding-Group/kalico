@@ -38,7 +38,7 @@ from extras.AFC_ACE import (
     afcACE, ACEConnection, ACESerialError, ACETimeoutError, REQUEST_TIMEOUT,
     _ACE_CLAIMED_PORTS, _sysfs_usb_ttys, _usb_attr, debug_enabled, run_off_reactor,
 )
-from extras.AFC_ACE2_flash import ACE2Flash
+from extras.AFC_ACE_flash import ACE2Flash
 from extras.AFC_ACE2_autodry import ACE2AutoDry
 
 if TYPE_CHECKING:
@@ -514,6 +514,8 @@ def _decode_status(fields: Dict[int, List[Tuple[int, Any]]]) -> Dict[str, Any]:
             'slot_status': slot_state,
             'sku': '', 'type': '',
             'rfid': 2 if filament_state == 'identified' else 0,
+            # As the firmware has it: 0 empty, 1 unknown, 2 identified, 3 identifying
+            'tag_state': _fval(sub, 2, 0),
             'brand': '',
             'color': [0, 0, 0],
         })
@@ -694,6 +696,8 @@ def v2_response_to_v1(cmd: int, seq: int, payload: bytes,
             # (version 0x03xx) carry the tag's UID in them; see fw_info_to_tag.
             'length': _fval(fields, 9, 0),
             'icon_type': _fval(fields, 10, 0),
+            # The tag chip's UID, from OpenCubic 1.0.8 on; '' from any other firmware
+            'uid': _fstr(fields, 13, ''),
             'extruder_temp': extruder_temp,
             'hotbed_temp': bed_temp,
             # Full raw field map for diagnostics (see AFC_ACE_RFID_DUMP).
@@ -1253,6 +1257,7 @@ class afcACE2(afcACE):
     swaps the serial transport to the V2 protocol."""
 
     _LOGO_TITLE = "ACE 2 PRO"
+    _FLASH = ACE2Flash
     # Unlike V1, the ACE 2's insert preload only grips the filament at the slot;
     # it does not advance it to the hub. Defer to prep_post_load's dist_hub feed
     # so the lane actually stages to the hub after a fresh insert settles.
@@ -1347,10 +1352,6 @@ class afcACE2(afcACE):
         # The unit turns the identify back on across a reset, so set it on every
         # connect and reconnect.
         self.printer.register_event_handler("afc_ace:connected", self._handle_ace_connected)
-        # AFC_ACE_FLASH: firmware from the ace_firmware folder, over this unit's port
-        self._flash = ACE2Flash(self)
-        self.gcode.register_mux_command('AFC_ACE_FLASH', "UNIT", self.name, self._flash.cmd,
-                                        desc=ACE2Flash.cmd_help)
         # AFC_ACE_AUTO_DRY: starts the dryer when the box is humid
         self._auto_dry = ACE2AutoDry(self, config)
 
