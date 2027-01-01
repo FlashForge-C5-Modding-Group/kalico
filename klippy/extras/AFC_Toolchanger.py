@@ -233,9 +233,6 @@ class AfcToolchanger(afcUnit):
         lane.extruder_obj.next_pickup = True
         self._increase_unselect()
         self.afc.function.log_toolhead_pos("Before toolswap: ")
-        # Save the current position before switching tools and subtract offsets
-        for i in range(0, 3):
-            self.afc.last_gcode_position[i] -= self.afc.gcode_move.base_position[i]
         # Perform a tool swap by selecting the appropriate extruder based on the lane's extruder object.
         self.afc.afcDeltaTime.log_with_time("Performing tool swap")
         name = lane.extruder_obj.th_extruder_name
@@ -263,12 +260,13 @@ class AfcToolchanger(afcUnit):
         if self.afc.afc_stats.average_tool_swap_time:
             self.afc.afc_stats.average_tool_swap_time.average_time(self.afc.afcDeltaTime.delta_time)
         lane.extruder_obj.status = self.afc.current_state = State.IDLE
-        # Update the base position and homing position after the tool swap.
-        self.afc.base_position   = list(self.afc.gcode_move.base_position)
-        self.afc.homing_position = list(self.afc.gcode_move.homing_position)
-        # Update the last_gcode_position to reflect the new base position after the tool swap.
+        # Move the saved position from the old tool's offsets to the new one's.
+        # Only now: after a failed change it must still be the old tool's.
         for i in range(0, 3):
-            self.afc.last_gcode_position[i] += self.afc.gcode_move.base_position[i]
+            base = self.afc.gcode_move.base_position[i]
+            self.afc.last_gcode_position[i] += base - self.afc.base_position[i]
+            self.afc.base_position[i] = base
+        self.afc.homing_position = list(self.afc.gcode_move.homing_position)
 
         self.afc.function.log_toolhead_pos("After toolswap: ")
         lane.extruder_obj.estats.tool_selected.increase_count()
