@@ -39,6 +39,7 @@ from extras.AFC_ACE import (
     _ACE_CLAIMED_PORTS, _sysfs_usb_ttys, _usb_attr, debug_enabled,
 )
 from extras.AFC_ACE2_flash import ACE2Flash
+from extras.AFC_ACE2_autodry import ACE2AutoDry
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
@@ -1298,6 +1299,19 @@ class afcACE2(afcACE):
         self._flash = ACE2Flash(self)
         self.gcode.register_mux_command('AFC_ACE_FLASH', "UNIT", self.name, self._flash.cmd,
                                         desc=ACE2Flash.cmd_help)
+        # AFC_ACE_AUTO_DRY: starts the dryer when the box is humid
+        self._auto_dry = ACE2AutoDry(self, config)
+
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+        """
+        The ACE's status, with that of automatic drying.
+
+        :param eventtime: Reactor event time.
+        :return dict: The status dict.
+        """
+        status = super().get_status(eventtime)
+        status.update(self._auto_dry.get_status())
+        return status
 
     def _apply_feed_check(self) -> None:
         """
