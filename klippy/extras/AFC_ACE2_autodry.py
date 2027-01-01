@@ -14,22 +14,27 @@ HUMID_FOR = 600.0       # seconds above the limit before it starts: not for an o
 STALE = 60.0            # a humidity older than this is not one to heat on
 MOST_TRIES = 3          # cycles in a row that leave the box humid
 
-# What a material is dried at, C. A spool in the box goes soft before its
-# filament does, so these are lower than an oven's. By the start of its name, in
-# this order: PLA-CF is PLA, and PA comes last as other names start with it.
+# What a material is dried at by itself, and the most it takes when somebody chose
+# a temperature, C. A spool in the box goes soft before its filament does, so these
+# are lower than an oven's. By the start of its name, in this order: PLA-CF is PLA,
+# and PA comes last as other names start with it.
 UNKNOWN_C = 45.0
-MATERIALS = (("PLA", 50.0), ("PVA", 50.0), ("PVB", 50.0), ("BVOH", 50.0),
-             ("TPU", 55.0), ("TPE", 55.0), ("PEBA", 55.0),
-             ("PET", 65.0), ("PCTG", 65.0), ("HIPS", 65.0), ("PP", 55.0),
-             ("ABS", 70.0), ("ASA", 70.0), ("PC", 70.0), ("PA", 70.0), ("NYLON", 70.0))
+COOLEST_C = 35
+MATERIALS = (("PLA", 50.0, 55.0), ("PVA", 50.0, 70.0), ("PVB", 50.0, 55.0), ("BVOH", 50.0, 70.0),
+             ("TPU", 55.0, 70.0), ("TPE", 55.0, 70.0), ("PEBA", 55.0, 70.0),
+             ("PET", 65.0, 70.0), ("PCTG", 65.0, 70.0), ("HIPS", 65.0, 70.0), ("PP", 55.0, 70.0),
+             ("ABS", 70.0, 70.0), ("ASA", 70.0, 70.0), ("PC", 70.0, 70.0), ("PA", 70.0, 70.0),
+             ("NYLON", 70.0, 70.0))
 
 
-def drying_temp(material: Optional[str]) -> float:
+def drying_temp(material: Optional[str], chosen: Optional[float] = None) -> float:
+    """Somebody who chose a temperature is believed about a material that isn't
+    known here, but not about PLA at 70."""
     name = (material or "").strip().upper()
-    for start, temp in MATERIALS:
+    for start, usual, most in MATERIALS:
         if name.startswith(start):
-            return temp
-    return UNKNOWN_C
+            return usual if chosen is None else min(chosen, most)
+    return UNKNOWN_C if chosen is None else chosen
 
 
 class ACE2AutoDry:
@@ -64,16 +69,20 @@ class ACE2AutoDry:
         saved = self.printer.lookup_object("save_variables", None)
         if saved is not None:
             value = saved.allVariables.get(self._key)
-            # [0 or 1, humidity], as cmd() saves it
-            if (isinstance(value, (list, tuple)) and len(value) == 2
+            # [0 or 1, humidity, temperature or 0], as cmd() saves it; without the
+            # temperature it's from before that could be chosen
+            if (isinstance(value, (list, tuple)) and len(value) in (2, 3)
                     and all(isinstance(v, int) for v in value)
                     and 10 <= value[1] <= 90):
                 self.enabled, self.humidity = bool(value[0]), value[1]
+                if len(value) == 3 and (value[2] == 0 or COOLEST_C <= value[2]):
+                    self.temperature = value[2] or None
         reactor = self.afc.reactor
         reactor.register_timer(self._tick, reactor.monotonic() + TICK)
 
     def get_status(self) -> dict:
         return {"ace_auto_dry": self.enabled, "ace_auto_dry_humidity": self.humidity,
+                "ace_auto_dry_temperature": self.temperature or 0,
                 "ace_auto_dry_state": self.state if self.enabled else ""}
 
     def _filled(self) -> List[Tuple[int, str]]:
@@ -89,10 +98,8 @@ class ACE2AutoDry:
 
     def target(self) -> float:
         """What the box may be dried at: never more than its most delicate
-        spool takes, also with auto_dry_temperature set."""
-        temp = min(drying_temp(material) for _, material in self._filled())
-        if self.temperature is not None:
-            temp = min(temp, self.temperature)
+        spool takes, also at a chosen temperature."""
+        temp = min(drying_temp(material, self.temperature) for _, material in self._filled())
         return min(temp, self.unit.max_dryer_temperature)
 
     def _tick(self, eventtime: float) -> float:
@@ -159,28 +166,35 @@ class ACE2AutoDry:
 
     def cmd(self, gcmd: Any) -> None:
         """
-        Turns automatic drying on or off, and sets from what humidity. Kept
-        across restarts. Without parameters it says how things are.
+        Turns automatic drying on or off, and sets from what humidity and at what
+        temperature: 0 is by material. Kept across restarts. Without parameters it
+        says how things are.
 
         Usage
         -------
-        `AFC_ACE_AUTO_DRY UNIT=<unit> [ENABLE=<0|1>] [HUMIDITY=<percent>]`
+        `AFC_ACE_AUTO_DRY UNIT=<unit> [ENABLE=<0|1>] [HUMIDITY=<percent>] [TEMP=<C>]`
         """
         enabled = gcmd.get_int("ENABLE", None, minval=0, maxval=1)
         humidity = gcmd.get_int("HUMIDITY", None, minval=10, maxval=90)
+        temp = gcmd.get_int("TEMP", None, minval=0, maxval=int(self.unit.max_dryer_temperature))
+        if temp is not None and 0 < temp < COOLEST_C:
+            raise gcmd.error(f"TEMP is {COOLEST_C} or more, or 0 to go by the material")
         if enabled is not None:
             self.enabled = bool(enabled)
             self._tries, self._told, self._humid_since = 0, False, None
         if humidity is not None:
             self.humidity = humidity
-        if ((enabled is not None or humidity is not None)
+        if temp is not None:
+            self.temperature = temp or None
+        if ((enabled is not None or humidity is not None or temp is not None)
                 and self.printer.lookup_object("save_variables", None) is not None):
             self.unit.gcode.run_script_from_command(
                 f'SAVE_VARIABLE VARIABLE={self._key} '
-                f'VALUE="[{int(self.enabled)}, {self.humidity}]"')
+                f'VALUE="[{int(self.enabled)}, {self.humidity}, {int(self.temperature or 0)}]"')
         if not self.enabled:
             gcmd.respond_info(f"ACE {self.unit.name}: automatic drying is off")
             return
         gcmd.respond_info(f"ACE {self.unit.name}: dries by itself from {self.humidity}% "
-                          f"humidity, for {self.duration:g} min"
+                          f"humidity, at {f'{self.temperature:g}C' if self.temperature else 'what the material takes'}"
+                          f", for {self.duration:g} min"
                           + ("" if self.while_printing else ", not during a print"))

@@ -129,7 +129,8 @@ class AutoDryTest(unittest.TestCase):
         lanes = self.unit.lanes
         for first, second, option, want in (
                 ("ASA-CF", None, None, 70.), ("ASA-CF", "PLA+", None, 50.),
-                ("PA6-CF", "", None, 45.), ("PETG", None, 80., 65.),
+                ("PA6-CF", "", None, 45.), ("PETG", None, 80., 70.),
+                ("PLA-CF", "ABS", 70., 55.), ("", None, 60., 60.), ("PLA", None, 45., 45.),
                 ("ABS", None, 55., 55.)):
             lanes["lane1"].material = first
             lanes["lane2"].material = second
@@ -141,16 +142,17 @@ class AutoDryTest(unittest.TestCase):
 
     def test_choice_is_saved_and_read_back(self):
         gcmd = mock.Mock()
-        gcmd.get_int.side_effect = lambda key, *a, **k: {"ENABLE": 1, "HUMIDITY": 35}[key]
+        gcmd.get_int.side_effect = lambda key, *a, **k: {"ENABLE": 1, "HUMIDITY": 35, "TEMP": 60}[key]
         self.dry = self.make()
         self.dry.cmd(gcmd)
         self.unit.gcode.run_script_from_command.assert_called_once_with(
-            'SAVE_VARIABLE VARIABLE=auto_dry_ace_1 VALUE="[1, 35]"')
-        for value, want in (([1, 35], (True, 35)), ("rubbish", (False, 40)), ([1, 500], (False, 40))):
+            'SAVE_VARIABLE VARIABLE=auto_dry_ace_1 VALUE="[1, 35, 60]"')
+        for value, want in (([1, 35], (True, 35, None)), ([1, 35, 60], (True, 35, 60)), ([0, 35, 0], (False, 35, None)),
+                            ([1, 35, 7], (True, 35, None)), ("rubbish", (False, 40, None)), ([1, 500, 50], (False, 40, None))):
             self.saved.allVariables = {"auto_dry_ace_1": value}
             other = self.make()
             other._ready()
-            self.assertEqual((other.enabled, other.humidity), want)
+            self.assertEqual((other.enabled, other.humidity, other.temperature), want)
 
 
 if __name__ == "__main__":
