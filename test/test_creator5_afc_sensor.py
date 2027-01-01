@@ -262,6 +262,7 @@ class Creator5AfcSensorTest(unittest.TestCase):
                            'tool_swap', {'State': state})
         afc = mock.Mock()
         afc.last_gcode_position = [0., 0., 0., 0.]
+        afc.base_position = [0., 0., 0., 0.]
         afc.gcode_move.base_position = [0., 0., 0., 0.]
         afc.gcode_move.homing_position = [0., 0., 0., 0.]
         afc.afcDeltaTime.delta_time = 1.
@@ -279,6 +280,54 @@ class Creator5AfcSensorTest(unittest.TestCase):
         lane.activate_toolhead_extruder.assert_called_once_with()
         afc.function._handle_activate_extruder.assert_not_called()
         afc.toolhead.wait_moves.assert_not_called()
+
+    def test_failed_toolchange_keeps_the_saved_position(self):
+        # Paused with T0. T1 stays in its dock, T0 is picked up again, and
+        # RESUME goes back to the saved position with T0's offsets.
+        swap = load_method('AFC_Toolchanger.py', 'AfcToolchanger',
+                           'tool_swap', {'State': mock.Mock()})
+        offsets = [[0., 0., 1.5], [.02, -.25, 1.7]]
+        afc = mock.Mock()
+        afc.afcDeltaTime.delta_time = 1.
+        afc.last_gcode_position = [120., 110., 16.5, 500.]
+        afc.base_position = offsets[0] + [179.]
+        afc.homing_position = offsets[0] + [0.]
+        gcode_move = afc.gcode_move
+        gcode_move.base_position = offsets[0] + [179.]
+        gcode_move.homing_position = offsets[0] + [0.]
+        fails = False
+
+        def select(script):
+            # The offsets are set before the head is picked up, and the new
+            # extruder's E starts again
+            offset = offsets[int(script[-1])]
+            gcode_move.base_position = offset + [0.]
+            gcode_move.homing_position = offset + [0.]
+            if fails:
+                raise RuntimeError('T1 stayed in its dock')
+        afc.gcode.run_script_from_command.side_effect = select
+
+        def change(tool):
+            extruder = mock.Mock(custom_tool_swap='C5_TOOL_SELECT T=%d' % tool,
+                                 th_extruder_name='extruder')
+            swap(mock.Mock(afc=afc), mock.Mock(extruder_obj=extruder), gcmd=None)
+
+        def assert_saved(position, tool):
+            for got, expected in zip(afc.last_gcode_position, position):
+                self.assertAlmostEqual(got, expected)
+            self.assertEqual(afc.base_position, offsets[tool] + [179.])
+            self.assertEqual(afc.homing_position, offsets[tool] + [0.])
+
+        fails = True
+        with self.assertRaises(RuntimeError):
+            change(1)
+        assert_saved([120., 110., 16.5, 500.], 0)
+        fails = False
+        change(0)
+        assert_saved([120., 110., 16.5, 500.], 0)
+        # And a change that works moves it to the new head's offsets
+        change(1)
+        assert_saved([120.02, 109.75, 16.7, 500.], 1)
 
     def test_unused_td1_probe_is_disabled_without_moonraker_query(self):
         get_td1_present = load_method('AFC.py', 'afc', 'td1_present')
