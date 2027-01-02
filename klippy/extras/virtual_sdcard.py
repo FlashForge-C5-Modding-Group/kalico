@@ -577,6 +577,9 @@ class VirtualSD:
 
     # Set by exclude_object: takes an excluded object's moves off lines
     skip_moves = None
+    # Called between two lines of the file, when the position in the file and
+    # the one in the print match. Set by power_loss_recovery while it needs it.
+    after_line = None
 
     def work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
@@ -755,6 +758,8 @@ class VirtualSD:
                 break
             self.cmd_from_sd = False
             self.file_position = self.next_file_position
+            if self.after_line is not None:
+                self.after_line()
             if self.reactor.monotonic() >= next_yield:
                 self.reactor.pause(self.reactor.NOW)
                 next_yield = self.reactor.monotonic() + 0.010

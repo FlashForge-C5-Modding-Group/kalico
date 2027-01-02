@@ -18,11 +18,18 @@ import logging
 import os
 import time
 
-from klippy.extras.latest_file_writer import LatestFileWriter
+from klippy.extras.latest_file_writer import SlotFileWriter, read_slots
 from klippy.extras.bed_mesh import ZMesh
 
 DEFAULT_MACRO_VARIABLES = ('_OC_NOTOWER:armed', '_OC_NOTOWER:grams',
                            '_OC_NOTOWER:temps', '_OC_NOTOWER:densities')
+
+POLL_TIME = 1.
+# Least seconds between saves for a new layer, for small and spiral ones
+LAYER_SAVE_TIME = 3.
+LAYER_Z = .03
+# A planned move is timed well within this
+PLAN_TIMEOUT = 20.
 
 class PowerLossRecovery:
     def __init__(self, config):
@@ -61,12 +68,18 @@ class PowerLossRecovery:
         # The last snapshot written, kept to update its Z while paused or in
         # a toolchange
         self._last_snapshot = None
+        # Taken but not printed yet: their states, and when that ends
+        self._printing = []
+        self._taken_at = None  # when a snapshot was taken last
+        self._bed_moved = False  # a toolchange or pause saved another Z
+        # The mesh as it is saved, for as long as it's this one
+        self._saved_mesh = (None, None)
         # State files are written (with fsync) by a background thread: an
         # fsync on the printer's eMMC can block for hundreds of ms, and on the
         # reactor thread that starves step generation ("Stepper too far in
         # past"). Only the newest state matters, so a newer one replaces an
-        # unwritten older one.
-        self._writer = LatestFileWriter(self.state_path, 'power_loss_recovery')
+        # unwritten older one. In place: see SlotFileWriter about the wear.
+        self._writer = SlotFileWriter(self.state_path, 'power_loss_recovery')
         self._timer = self.reactor.register_timer(self._poll)
         self._bed_timer = self.reactor.register_timer(self._hold_bed)
         self.printer.register_event_handler('klippy:ready', self._handle_ready)
@@ -136,21 +149,25 @@ class PowerLossRecovery:
     # -- persistence -------------------------------------------------
     def _load_state(self):
         try:
-            with open(self.state_path, 'r') as f:
-                return json.load(f)
-        except (OSError, ValueError):
+            return json.loads(read_slots(self.state_path) or 'null')
+        except ValueError:
             return None
 
     def _write_state(self, state):
         self._writer.submit(json.dumps(state))
 
     # -- periodic snapshot --------------------------------------------
+    # The poll only decides that a save is due. _after_line takes it at the
+    # next line of the file that prints, and the poll writes it once the
+    # nozzle has got there: what is read from Klipper is where the print will
+    # be when the moves planned so far are done, up to seconds ahead.
     def _poll(self, eventtime):
         print_stats = self.printer.lookup_object('print_stats', None)
         if print_stats is None:
             return eventtime + self.save_interval
         status = print_stats.get_status(eventtime)
         state = status['state']
+        wait = POLL_TIME
         if state == 'printing':
             if self._last_state not in ('printing', 'paused'):
                 # A print just started. Saving waits for its first layer:
@@ -158,6 +175,7 @@ class PowerLossRecovery:
                 # Until then no older recovery state may be offered either.
                 self._armed = self._arm_next_print
                 self._arm_next_print = False
+                self._reset_saving()
                 if not self._armed:
                     self._last_snapshot = None
                     self._write_state({'in_progress': False})
@@ -171,14 +189,18 @@ class PowerLossRecovery:
                 if layer is not None and layer >= 1:
                     self._armed = True
             if self._armed:
+                wait = self._write_printed(eventtime)
                 if self._toolchange_active(eventtime):
                     # The head is at a dock or on its way to or from one: keep
                     # the print's last snapshot (#28), only follow the bed
+                    self._watch_lines(None)
                     self._track_bed_z(eventtime)
-                else:
-                    self._snapshot(eventtime, status)
+                elif self._save_due(eventtime):
+                    self._watch_lines(self._after_line)
         elif state == 'paused':
+            self._watch_lines(None)
             if self._armed:
+                self._write_printed(eventtime)
                 self._track_bed_z(eventtime)
         elif self._last_state in ('printing', 'paused') and state in (
                 'complete', 'cancelled', 'error', 'standby'):
@@ -189,8 +211,83 @@ class PowerLossRecovery:
             self.pending = None
             self._armed = False
             self._last_snapshot = None
+            self._reset_saving()
         self._last_state = state
-        return eventtime + self.save_interval
+        return eventtime + min(wait, self.save_interval)
+
+    def _reset_saving(self):
+        self._watch_lines(None)
+        self._printing = []
+        self._taken_at = None
+        self._bed_moved = False
+
+    def _watch_lines(self, callback):
+        virtual_sdcard = self.printer.lookup_object('virtual_sdcard', None)
+        if virtual_sdcard is not None:
+            virtual_sdcard.after_line = callback
+
+    def _save_due(self, eventtime):
+        if self._taken_at is None or self._bed_moved:
+            return True
+        since = eventtime - self._taken_at
+        # A new layer soon too: the bed is lower than the saved Z from there on
+        return since >= self.save_interval or (
+            since >= LAYER_SAVE_TIME and self._new_layer())
+
+    def _new_layer(self):
+        last = self._printing[-1]['state'] if self._printing else self._last_snapshot
+        if last is None:
+            return True
+        z = self.printer.lookup_object('gcode_move').get_status()['position'][2]
+        return abs(z - last['position'][2]) > LAYER_Z
+
+    def _after_line(self):
+        # Called between two lines of the file while a save is due. Only after
+        # one that prints: the Z of a hop is one the bed is at for a moment,
+        # and resuming from it would put the nozzle into the part.
+        try:
+            toolhead = self.printer.lookup_object('toolhead')
+            move = toolhead.lookahead.get_last()
+            if (move is None or len(move.axes_d) < 4 or move.axes_d[3] <= 0.
+                    or not (move.axes_d[0] or move.axes_d[1])):
+                return
+            self._watch_lines(None)
+            eventtime = self.reactor.monotonic()
+            if self._toolchange_active(eventtime) or not self._save_due(eventtime):
+                return  # it was only a hop that looked like a new layer
+            print_stats = self.printer.lookup_object('print_stats')
+            state = self._snapshot(eventtime, print_stats.get_status(eventtime))
+            if state is None:
+                return
+            self._taken_at = eventtime
+            self._bed_moved = False
+            printing = {'state': state, 'time': None, 'taken': eventtime}
+            self._printing.append(printing)
+            toolhead.register_lookahead_callback(
+                lambda print_time: printing.update(time=print_time))
+        except Exception:
+            # Never the reason that a print stops
+            logging.exception('power_loss_recovery: could not take a snapshot')
+            self._reset_saving()
+
+    def _write_printed(self, eventtime):
+        """Write the newest snapshot that has been printed. Returns how long
+        to wait for the next one."""
+        # One without a time for long: its move was dropped
+        self._printing = [p for p in self._printing if p['time'] is not None
+                          or eventtime - p['taken'] < PLAN_TIMEOUT]
+        if not self._printing:
+            return POLL_TIME
+        now = self.printer.lookup_object('toolhead').check_busy(eventtime)[1]
+        printed = [p for p in self._printing
+                   if p['time'] is not None and p['time'] <= now]
+        if printed:
+            self._printing = self._printing[len(printed):]
+            self._last_snapshot = printed[-1]['state']
+            self._write_state(self._last_snapshot)
+        if self._printing and self._printing[0]['time'] is not None:
+            return max(.05, min(POLL_TIME, self._printing[0]['time'] - now))
+        return POLL_TIME
 
     cmd_POWER_LOSS_RECOVERY_ARM_help = ('Start saving recovery state now (the end of '
                                         'the print start macro, before the first layer)')
@@ -229,6 +326,8 @@ class PowerLossRecovery:
         z = toolhead.get_position()[2]
         if last.get('toolhead_z') is not None and abs(z - last['toolhead_z']) < .001:
             return
+        # The print goes on from another Z than this: save again once it does
+        self._bed_moved = True
         self._last_snapshot = dict(last, toolhead_z=z)
         self._write_state(self._last_snapshot)
 
@@ -259,13 +358,6 @@ class PowerLossRecovery:
         toolchanger = self.printer.lookup_object(self.toolchanger_name, None)
         if toolchanger is not None:
             tool = toolchanger.get_status(eventtime).get('active_tool')
-        mesh = None
-        bed_mesh = self.printer.lookup_object('bed_mesh', None)
-        z_mesh = bed_mesh.get_mesh() if bed_mesh is not None else None
-        if z_mesh is not None:
-            mesh = {'name': z_mesh.get_profile_name(),
-                    'params': z_mesh.get_mesh_params(),
-                    'points': z_mesh.get_probed_matrix()}
         info = print_stats_status.get('info') or {}
         state = {
             'in_progress': True,
@@ -278,7 +370,7 @@ class PowerLossRecovery:
             'position': [pos.x, pos.y, pos.z, pos.e],
             # Z the motors were at, after the bed mesh
             'toolhead_z': self.printer.lookup_object('toolhead').get_position()[2],
-            'bed_mesh': mesh,
+            'bed_mesh': self._mesh(),
             'print_duration': print_stats_status.get('print_duration', 0.),
             'total_duration': print_stats_status.get('total_duration', 0.),
             'filament_used': print_stats_status.get('filament_used', 0.),
@@ -294,8 +386,21 @@ class PowerLossRecovery:
             'macro_variables': self._macro_variables(),
             'timestamp': time.time(),
         }
-        self._last_snapshot = state
-        self._write_state(state)
+        return state
+
+    def _mesh(self):
+        bed_mesh = self.printer.lookup_object('bed_mesh', None)
+        z_mesh = bed_mesh.get_mesh() if bed_mesh is not None else None
+        if z_mesh is None:
+            return None
+        if self._saved_mesh[0] is not z_mesh:
+            self._saved_mesh = (z_mesh, {
+                'name': z_mesh.get_profile_name(),
+                'params': z_mesh.get_mesh_params(),
+                # To a hundredth of a micron, which keeps a save in one block
+                'points': [[round(z, 5) for z in row]
+                           for row in z_mesh.get_probed_matrix()]})
+        return self._saved_mesh[1]
 
     # -- resume ---------------------------------------------------------
     cmd_RECOVER_PRINT_help = 'Resume the print interrupted at the last abnormal shutdown'
@@ -383,13 +488,15 @@ class PowerLossRecovery:
         fan_speed = state.get('fan_speed', 0.)
         self.gcode.run_script_from_command('M106 S%d' % round(fan_speed * 255))
         self._restore_macro_variables(gcmd, state.get('macro_variables') or {})
+        # Kept until the first snapshot replaces it, in case the power goes
+        # again before. The bed is at the print now, no longer lifted.
+        self._last_snapshot = self._note_recovery_z(state)
         self.gcode.run_script_from_command('M23 %s' % filename)
         self._restore_print_stats(print_stats, state)
         self.gcode.run_script_from_command('M26 S%d' % file_position)
         virtual_sdcard.note_resumed_print()
         self._arm_next_print = True
         self.gcode.run_script_from_command('M24')
-        self._write_state({'in_progress': False})
         self.pending = None
 
     def _note_recovery_z(self, state):
