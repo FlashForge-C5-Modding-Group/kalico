@@ -1583,6 +1583,214 @@ class Creator5OffsetTests(unittest.TestCase):
         self.board._run.assert_called_once_with(
             'SET_GCODE_OFFSET Z=2.7689 MOVE=1 MOVE_SPEED=100')
 
+    def print_z(self, tool, hotend, bed):
+        zpath = os.path.join(self.temp.name, 'zoffset.json')
+        with open(zpath, 'w') as target:
+            target.write('{}\n')
+        self.board.zoffset_json_path = zpath
+        self.board._preflight = lambda command: ([True] * 4, [], tool)
+        self.board._run = mock.Mock()
+        self.board.cmd_auto_nozzle_z(GCmd(T=tool, HOTEND=hotend, BED=bed))
+        return float(self.board._run.call_args.args[0].split('Z=')[1].split()[0])
+
+    def test_print_goes_by_the_measured_nozzle_growth(self):
+        board = self.board
+        board.measurements = [[15., 215., 1.5] for _ in range(4)]
+        board.nozzle_shifts = [(), (), [[120., 0.], [190., .02], [250., .06]], ()]
+        board.cmd_save_offsets_json(GCmd())
+        board.nozzle_shifts = ((),) * 4
+        board._load_extruder_json()  # as after a restart
+        self.assertEqual(board.nozzle_shifts[2], [[120., 0.], [190., .02], [250., .06]])
+        for hotend, growth in ((120., 0.), (155., .01), (190., .02), (220., .04), (250., .06)):
+            for bed, lower in ((60., 0.), (105., .08)):
+                self.assertAlmostEqual(self.print_z(2, hotend, bed), 2.5 + growth - lower, 4)
+                self.assertAlmostEqual(self.print_z(0, hotend, bed),  # not measured
+                                       2.5 + (hotend - 120.) * .00045 - lower, 4)
+        self.assertTrue(2.56 < self.print_z(2, 270., 60.) < 2.58)
+        # the heads picked up later in the print
+        board.cmd_print_z_plan(GCmd(HOTEND0=220., HOTEND2=220.))
+        self.assertAlmostEqual(board.print_z_corrections[0], .045)
+        self.assertAlmostEqual(board.print_z_corrections[2], .04)
+        board._refuse_while_printing = lambda gcmd: None
+        board.cmd_nozzle_temps(GCmd(CLEAR=1))
+        with open(self.path) as source:
+            self.assertNotIn('nozzle_shifts', source.read())
+
+    def test_broken_saved_temperatures_are_reported(self):
+        for value in ('[[50, 0]]', '[[80, 0], [50, 0]]', '[[50, 0], [80, NaN]]',
+                      '[[50], [80]]', '7'):
+            with open(self.path, 'w') as target:
+                target.write('{"t1_nozzle_shifts": %s}\n' % value)
+            self.board.printer.config_error = RuntimeError
+            with self.subTest(value), self.assertRaisesRegex(RuntimeError, 'Invalid'):
+                self.board._load_extruder_json()
+
+    def hot_printer(self, height, bed=24.):
+        """A printer whose levelboard is touched at height(tool or None, nozzle
+        temperature, bed temperature). Returns what it did, in order."""
+        board, log = self.board, []
+        names = ['extruder', 'extruder1', 'extruder2', 'extruder3']
+        now = dict.fromkeys(names, 25.)
+        now['heater_bed'] = bed
+        targets, state = {}, {'tool': None, 'time': 0.}
+        def heat(name, temp):
+            targets[name] = temp
+            log.append(('set', name, temp))
+            self.assertLessEqual(sum(targets.get(n, 0.) > 0. for n in names), 2)
+        def run(command):
+            words = dict(w.split('=') for w in command.split()[1:] if '=' in w)
+            if command.startswith('SET_HEATER_TEMPERATURE'):
+                return heat(words['HEATER'], float(words['TARGET']))
+            log.append(command)
+            if command.startswith('TEMPERATURE_WAIT'):
+                self.assertGreater(targets[words['SENSOR']], 0.)
+                now[words['SENSOR']] = max(now[words['SENSOR']], targets[words['SENSOR']])
+            elif command.startswith('AFC_SELECT_TOOL'):
+                state['tool'] = names.index(words['TOOL'])
+            elif command == 'AFC_UNSELECT_TOOL':
+                self.assertLessEqual(now[names[state['tool']]], 123.)
+                state['tool'] = None
+            elif command.startswith('C5_TOOL_OFFSET_CALIBRATE'):
+                tool = state['tool']
+                board.measurements[tool][2] = height(tool, 120., now['heater_bed'])
+            elif command.startswith('C5_LEVELBOARD_REFERENCE'):
+                board.station_z = height(None, 0., now['heater_bed'])
+        def pause(until):
+            state['time'] = until
+            for name in names:
+                if now[name] > targets.get(name, 0.) > 0.:
+                    now[name] = max(targets[name], now[name] - 2.)
+        def lookup(name, *default):
+            if name == 'heaters':
+                return types.SimpleNamespace(
+                    lookup_heater=lambda n: n, set_temperature=heat)
+            if name in now:
+                return mock.Mock(get_status=lambda t: {'temperature': now[name]})
+            if name.startswith('filament_switch_sensor') or name == 'AFC':
+                return None
+            return mock.Mock(**{'get_status.return_value': {
+                'homing_origin': (0., 0., 1., 0.), 'state': 'standby'}})
+        def probe(gcmd, x, y):
+            tool = state['tool']
+            log.append(('probe', tool, now['heater_bed'], now[names[tool]] if tool is not None else None))
+            return height(tool, now[names[tool]] if tool is not None else 0., now['heater_bed'])
+        board._run = run
+        board.printer.lookup_object.side_effect = lookup
+        board.printer.get_reactor.return_value = mock.Mock(
+            monotonic=lambda: state['time'], pause=pause)
+        board._with_motion = lambda gcmd, operation: operation()
+        board._preflight = lambda gcmd, **kw: ([], [], state['tool'])
+        board._check_plate_removed = lambda gcmd: log.append('plate') or 0.
+        board._probe_fixture_z = probe
+        board._move = lambda **move: log.append(move)
+        board._move_to_prep_bucket = lambda: log.append('bucket')
+        board._leave_bucket = lambda: log.append('leave')
+        board.purge_wipe_switch = None
+        board.offset_calibration_hotend_temp, board.offset_calibration_bed_temp = 120., 50.
+        board.offset_calibration_nozzle_temps = '190, 250'
+        board.offset_calibration_nozzle_settle = 30.
+        board.tool_fixture_shift_x = 0.
+        return log, now
+
+    def test_nozzles_are_measured_hot_and_docked_cool(self):
+        log, now = self.hot_printer(lambda tool, nozzle, bed: 1. + (nozzle - 120.) * .0006)
+        before = [list(m) for m in self.board.measurements]
+        self.board.cmd_nozzle_temp_calibrate(GCmd(BUILDPLATE_REMOVED=1))
+        for points in self.board.nozzle_shifts:
+            self.assertEqual(points, [[120., 0.], [190., .042], [250., .078]])
+        self.assertEqual(self.board.measurements, before)  # the offsets stay
+        self.assertEqual([s[3] for s in log if isinstance(s, tuple) and s[0] == 'probe'],
+                         [120., 190., 250.] * 4)
+        # heats and cools over the bucket
+        for hot in (190., 250., 120.):
+            at = max(i for i, s in enumerate(log) if s == ('set', 'extruder2', hot))
+            self.assertEqual(log[at - 1], 'bucket')
+        self.assertEqual(log[-1], 'TURN_OFF_HEATERS')
+
+    def test_nozzle_heights_metal_cannot_have_are_not_used(self):
+        for name, height in (
+                ('plastic under it once', lambda t: 1. + (t - 120.) * .0005 + (.08 if t == 190. else 0.)),
+                ('shrinks', lambda t: 1. - (t - 120.) * .0002),
+                ('does not grow', lambda t: 1.),
+                ('grows far too much', lambda t: 1. + (t - 120.) * .002)):
+            with self.subTest(name):
+                self.hot_printer(lambda tool, nozzle, bed: height(nozzle))
+                old = [[120., 0.], [250., .06]]
+                self.board.nozzle_shifts = [(), (), old, ()]
+                gcmd = GCmd(BUILDPLATE_REMOVED=1, TOOL='2', SAVE=0)
+                self.board.cmd_nozzle_temp_calibrate(gcmd)
+                self.assertIs(self.board.nozzle_shifts[2], old)
+                self.assertTrue(any('Clean the nozzle' in m for m in gcmd.messages))
+
+    def test_hot_nozzle_cools_over_the_bucket_after_an_error(self):
+        def height(tool, nozzle, bed):
+            if nozzle > 200.:
+                raise RuntimeError('no contact')
+            return 1.
+        log, now = self.hot_printer(height)
+        with self.assertRaisesRegex(RuntimeError, 'no contact'):
+            self.board.cmd_nozzle_temp_calibrate(GCmd(BUILDPLATE_REMOVED=1, TOOL='2'))
+        self.assertLessEqual(now['extruder2'], 123.)
+        self.assertEqual(log[-1 - log[::-1].index(('set', 'extruder2', 120.)) - 1], 'bucket')
+
+    def test_loaded_filament_stops_the_nozzle_measurement(self):
+        log, now = self.hot_printer(lambda *a: 1.)
+        full = {'extruder': True, 'extruder1': False, 'extruder2': True}
+        self.board._afc_extruder = lambda name, afc=None: types.SimpleNamespace(
+            fila_tool_start=mock.Mock(**{'get_status.return_value': {
+                'filament_detected': full.get(name, False)}}))
+        with self.assertRaisesRegex(RuntimeError, 'Unload the filament of T0, T2'):
+            self.board.cmd_nozzle_temp_calibrate(GCmd(BUILDPLATE_REMOVED=1))
+        self.assertEqual(log, [])
+        self.board.cmd_nozzle_temp_calibrate(GCmd(BUILDPLATE_REMOVED=1, TOOL='1', SAVE=0))
+
+    def test_temperature_lists(self):
+        self.hot_printer(lambda *a: 1.)
+        nozzle = lambda v: self.board._nozzle_temps(v, RuntimeError)
+        self.assertEqual(nozzle('1'), [190., 250.])
+        self.assertEqual(nozzle('240, 200'), [200., 240.])
+        for value in ('130', '400', 'hot', '', 'nan', '200,x'):
+            with self.subTest(value), self.assertRaisesRegex(RuntimeError, 'TEMPS must be'):
+                nozzle(value)
+
+    def test_wizard_remembers_what_was_asked_for(self):
+        self.hot_printer(lambda *a: 1.)
+        board = self.board
+        board.plate_removal_z, board.lower_bed_speed = 60., 10.
+        for homed in ('xyz', ''):
+            toolhead = mock.Mock()
+            toolhead.get_status.side_effect = lambda t: {'homed_axes': homed}
+            toolhead.get_position.return_value = [0., 0., 100., 0.]
+            board.printer.lookup_object.side_effect = (
+                lambda name, *d: toolhead if name == 'toolhead' else None)
+            def run(command):
+                nonlocal homed
+                ran.append(command)
+                homed = 'xyz' if command == 'G28' else homed
+            board._run = run
+            for step, tool, answers, want in (
+                    ('tool', '', ('All tools', 'Plate removed'),
+                     'C5_CALIBRATE_ALL_OFFSETS SAVE=1 BUILDPLATE_REMOVED=1'),
+                    ('nozzle', '', ('T2', 'Plate removed'),
+                     'C5_NOZZLE_TEMP_CALIBRATE TOOL=2 SAVE=1 BUILDPLATE_REMOVED=1')):
+                start, ran = homed, []
+                line = 'C5_OFFSET_WIZARD STEP=' + step
+                answers = list(answers)
+                while True:
+                    params = dict(p.split('=') for p in line.split()[1:])
+                    board.gcode = mock.Mock()
+                    board.cmd_offset_wizard(GCmd(**{
+                        k: int(v) if k in ('LEVELBOARD', 'NOZZLE') else v
+                        for k, v in params.items()}))
+                    if not answers:
+                        break
+                    shown = [c.args[0] for c in board.gcode.respond_raw.call_args_list]
+                    home = [s for s in shown if 'Home now|' in s]
+                    answer = 'Home now' if home else answers.pop(0)
+                    line = next(s for s in shown if 'button %s|' % answer in s).split('|')[1]
+                self.assertEqual(ran[-1], want)
+                homed = start
+
     def test_nozzle_z_guard_rejects_zero_or_missing_offset(self):
         self.board._preflight = lambda command: ([True] * 4, [], 0)
         self.board.print_z_baseline[0] = 2.85

@@ -134,9 +134,39 @@ class Creator5FlowSwitch(Creator5MiscSwitch):
         super().__init__(printer, gcode, 'flow_calibration', enabled)
 
 
+# C5_NOZZLE_TEMP_CALIBRATE
+NOZZLE_TEMP_MIN_STEP = 30.  # C above offset_calibration_hotend_temp
+NOZZLE_TEMP_MAX = 280.
+NOZZLE_MAX_SLOPE = .0015    # mm/C, three times the factory's tempOffset
+NOZZLE_MAX_OFF = .02        # mm a height may be off the line through them
+NOZZLE_COOL_TIMEOUT = 400.
+
+
+def _slope(points):
+    """mm/C of the line through the first point that fits the others best."""
+    base, base_z = points[0]
+    return (sum((temp - base) * (z - base_z) for temp, z in points[1:])
+            / sum((temp - base) ** 2 for temp, z in points[1:]))
+
+
+def _shift_at(points, temp, slope):
+    """Straight between the measured temperatures, on with slope outside."""
+    first, last = points[0], points[-1]
+    if temp <= first[0]:
+        return first[1] + (temp - first[0]) * slope
+    for (low, low_z), (high, high_z) in zip(points, points[1:]):
+        if temp <= high:
+            return low_z + (high_z - low_z) * (temp - low) / (high - low)
+    return last[1] + (temp - last[0]) * slope
+
+
 class Creator5Toolchanger:
     # Overridden from the config in __init__ (persist_babystep defaults on)
     persist_babystep = False
+    # Per tool [[temperature, mm], ...]: how its nozzle grows with heat.
+    # Empty: not measured, the factory's value.
+    nozzle_shifts = ((), (), (), ())
+    offset_calibration_hotend_temp = 120.
     _applied_z = None
     _zoffset_writer = None
     # (label, host time) at each point a toolchange waits on motion
@@ -259,6 +289,13 @@ class Creator5Toolchanger:
             'offset_calibration_hotend_temp', 120., minval=0.)
         self.offset_calibration_bed_temp = config.getfloat(
             'offset_calibration_bed_temp', 50., minval=0.)
+        # Temperatures C5_NOZZLE_TEMP_CALIBRATE measures each nozzle at, and
+        # the seconds at each of them before it does
+        self.offset_calibration_nozzle_temps = config.get(
+            'offset_calibration_nozzle_temps', '190, 250')
+        self.offset_calibration_nozzle_settle = config.getfloat(
+            'offset_calibration_nozzle_settle', 30., minval=0., maxval=600.)
+        self._nozzle_temps('1', config.error)
         self.max_mount_correction = config.getfloat(
             'max_mount_correction', 2., above=0.)
         self.max_offset_correction = config.getfloat(
@@ -555,6 +592,8 @@ class Creator5Toolchanger:
             ('C5_HOME_FOR_PRINT', self.cmd_home_for_print),
             ('C5_RECOVER_ATTACHED', self.cmd_recover_attached),
             ('C5_TOOL_OFFSET_CALIBRATE', self.cmd_offset_calibrate),
+            ('C5_NOZZLE_TEMP_CALIBRATE', self.cmd_nozzle_temp_calibrate),
+            ('C5_NOZZLE_TEMPS', self.cmd_nozzle_temps),
             ('C5_LEVELBOARD_REFERENCE_CALIBRATE',
              self.cmd_reference_calibrate),
             ('C5_SAVE_OFFSETS_JSON', self.cmd_save_offsets_json),
@@ -804,6 +843,15 @@ class Creator5Toolchanger:
                         if not math.isfinite(value):
                             raise ValueError('%s is not finite' % key)
                         self.measurements[tool][index] = value
+                key = 't%d_nozzle_shifts' % tool
+                points = [[float(v) for v in point]
+                          for point in data.get(key, ())]
+                temps = [point[0] for point in points]
+                if (any(len(point) != 2 or not all(
+                        math.isfinite(v) for v in point) for point in points)
+                        or temps != sorted(set(temps)) or len(points) == 1):
+                    raise ValueError('%s is not valid' % key)
+                self._set_nozzle_shifts(tool, points)
                 xkey = 'x_check_pos' + (str(tool) if tool else '')
                 ykey = 'y_check_pos' + (str(tool) if tool else '')
                 for key, index in ((xkey, 0), (ykey, 1)):
@@ -1038,9 +1086,22 @@ class Creator5Toolchanger:
             'T%d: %d\n' % (index, count) for index, count in enumerate(counts))
         self.toolchange_count_writer.submit(text)
 
-    def _print_correction(self, hotend, temp_coefficient, bed, first_layer):
-        return ((hotend - 120.) * temp_coefficient
-                - (0.08 if bed >= 100. else 0.)
+    def _set_nozzle_shifts(self, tool, points):
+        shifts = list(self.nozzle_shifts)
+        shifts[tool] = points
+        self.nozzle_shifts = shifts
+
+    def _print_correction(self, tool, hotend, temp_coefficient, bed,
+                          first_layer):
+        """What this print's temperatures add to the calibrated nozzle Z."""
+        nozzle = self.nozzle_shifts[tool]
+        if nozzle:
+            slope = _slope(nozzle)
+            correction = (_shift_at(nozzle, hotend, slope) - _shift_at(
+                nozzle, self.offset_calibration_hotend_temp or 120., slope))
+        else:
+            correction = (hotend - 120.) * temp_coefficient
+        return (correction - (0.08 if bed >= 100. else 0.)
                 - (0.06 if first_layer < 0.11 else 0.))
 
     def cmd_print_z_plan(self, gcmd):
@@ -1058,8 +1119,9 @@ class Creator5Toolchanger:
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise gcmd.error('Invalid automatic nozzle Z calibration: %s' % exc)
         self.print_z_corrections = [
-            self._print_correction(hotend, temp_coefficient, bed, first_layer)
-            if hotend > 0. else None for hotend in hotends]
+            self._print_correction(tool, hotend, temp_coefficient, bed,
+                                   first_layer)
+            if hotend > 0. else None for tool, hotend in enumerate(hotends)]
 
     def _apply_print_z(self, tool):
         correction = self.print_z_corrections[tool]
@@ -1112,8 +1174,8 @@ class Creator5Toolchanger:
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise gcmd.error('Invalid automatic nozzle Z calibration: %s' % exc)
         baseline = tool_z - station_z
-        correction = self._print_correction(hotend, temp_coefficient, bed,
-                                            first_layer)
+        correction = self._print_correction(tool, hotend, temp_coefficient,
+                                            bed, first_layer)
         offset = baseline + correction + self.z_adjustments[tool]
         if not 0.5 <= offset <= 5.:
             raise gcmd.error('Automatic T%d nozzle Z %.4f mm outside 0.5..5 mm'
@@ -1153,6 +1215,11 @@ class Creator5Toolchanger:
             for tool in range(4):
                 for axis, value in zip('xyz', self.measurements[tool]):
                     data['t%d_offset_%s' % (tool, axis)] = value
+                key = 't%d_nozzle_shifts' % tool
+                if self.nozzle_shifts[tool]:
+                    data[key] = self.nozzle_shifts[tool]
+                else:
+                    data.pop(key, None)
                 data['x_check_pos' + (str(tool) if tool else '')] = (
                     self.docks[tool][0])
                 data['y_check_pos' + (str(tool) if tool else '')] = (
@@ -2297,12 +2364,14 @@ class Creator5Toolchanger:
     def _calibration_transaction(self):
         measurements = [list(values) for values in self.measurements]
         station = self.station_x, self.station_y, self.station_z
+        nozzle_shifts = self.nozzle_shifts
         origin = tuple(self.printer.lookup_object('gcode_move').get_status()[
             'homing_origin'][:3])
         try:
             yield
         except Exception:
             self.measurements = measurements
+            self.nozzle_shifts = nozzle_shifts
             self.station_x, self.station_y, self.station_z = station
             if origin[2] >= .5:
                 self._run('SET_GCODE_OFFSET X=%.4f Y=%.4f Z=%.4f MOVE=0'
@@ -2883,6 +2952,158 @@ class Creator5Toolchanger:
                 'extruder' if tool == 0 else 'extruder%d' % tool,
                 self.offset_calibration_hotend_temp - 2.))
 
+    def _nozzle_temps(self, value, error):
+        """TEMPS, or 1 for the config's."""
+        low = ((self.offset_calibration_hotend_temp or 120.)
+               + NOZZLE_TEMP_MIN_STEP)
+        if value.strip() == '1':
+            value = self.offset_calibration_nozzle_temps
+        try:
+            temps = sorted(set(float(t) for t in value.split(',') if t.strip()))
+        except ValueError:
+            temps = []
+        if not temps or not all(low <= t <= NOZZLE_TEMP_MAX for t in temps):
+            raise error('TEMPS must be temperatures from %.0f to %.0f, with '
+                        'commas between them' % (low, NOZZLE_TEMP_MAX))
+        return temps
+
+    def _offset_each_head(self, tools, measure):
+        """Picks up, measures and docks each head, the first two of them
+        already heating: one that is done hands its place to the next."""
+        ahead = self.OFFSET_HEAT_MAX_HOTENDS
+        for index, tool in enumerate(tools):
+            self._run('AFC_SELECT_TOOL TOOL=%s' % (
+                'extruder' if tool == 0 else 'extruder%d' % tool))
+            measure(tool)
+            self._run('AFC_UNSELECT_TOOL')
+            self._offset_head_off(tool)
+            if index + ahead < len(tools) and self._offset_heating():
+                self._offset_heat([tools[index + ahead]], bed=False)
+
+    def _calibrate_nozzle_temps(self, gcmd, tool, temps):
+        # The nozzle grows as it heats, a little different for each head. It
+        # heats and cools over the purge bucket, as leftovers may ooze.
+        name = 'extruder' if tool == 0 else 'extruder%d' % tool
+        base = self.offset_calibration_hotend_temp
+        wipe = (self.purge_wipe_switch is not None
+                and self.purge_wipe_switch.enabled
+                and not self._purge_wipe_problem())
+        points = []
+        try:
+            for temp in [base] + temps:
+                self._move_to_prep_bucket()
+                self._run('SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.1f'
+                          % (name, temp))
+                self._run('TEMPERATURE_WAIT SENSOR=%s MINIMUM=%.1f MAXIMUM=%.1f'
+                          % (name, temp - 2., temp + 5.))
+                self._run('M400')
+                self._pause_ms(self.offset_calibration_nozzle_settle * 1000.)
+                if wipe:
+                    self._purge_wipe(self.purge_wipe_speed)
+                self._leave_bucket()
+                self._move(x=self.prep_approach_x, y=self.prep_approach_y,
+                           feed=6000, machine=False)
+                z = self._probe_fixture_z(
+                    gcmd, self.station_x + self.tool_fixture_shift_x,
+                    self.station_y)
+                points.append([temp, round(z - points[0][2], 5) if points
+                               else 0., z])
+                gcmd.respond_info('T%d at %.0f C: levelboard Z=%.4f (%+.4f)'
+                                  % (tool, temp, z, points[-1][1]))
+        finally:
+            # Docks take a head at this temperature, no hotter
+            self._move_to_prep_bucket()
+            self._cool_over_bucket(gcmd, name, base)
+        points = [point[:2] for point in points]
+        slope = _slope(points)
+        off = max(abs(z - slope * (temp - base)) for temp, z in points)
+        if not 0. < slope <= NOZZLE_MAX_SLOPE or off > NOZZLE_MAX_OFF:
+            # Not what metal does: most likely plastic under the nozzle
+            gcmd.respond_info(
+                'T%d: these heights are not a nozzle that grows with heat, so '
+                'they are not used. Clean the nozzle and try again.' % tool)
+            return
+        self._set_nozzle_shifts(tool, points)
+
+    def _cool_over_bucket(self, gcmd, name, target):
+        reactor = self.printer.get_reactor()
+        heater = self.printer.lookup_object(name)
+        self._run('SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.1f'
+                  % (name, target))
+        self._run('SET_FAN_SPEED FAN=%s SPEED=1' % PURGE_WIPE_FAN)
+        try:
+            deadline = reactor.monotonic() + NOZZLE_COOL_TIMEOUT
+            while (heater.get_status(reactor.monotonic())['temperature']
+                   > target + 3.):
+                if reactor.monotonic() >= deadline:
+                    raise gcmd.error('%s did not cool to %.0f C for docking'
+                                     % (name, target))
+                reactor.pause(reactor.monotonic() + 1.)
+        finally:
+            self._run('SET_FAN_SPEED FAN=%s SPEED=0' % PURGE_WIPE_FAN)
+
+    def _require_unloaded(self, gcmd, tools):
+        loaded = []
+        for tool in tools:
+            name = 'extruder' if tool == 0 else 'extruder%d' % tool
+            sensor = getattr(self._afc_extruder(name), 'fila_tool_start', None)
+            if sensor is None:
+                sensor = self.printer.lookup_object(
+                    'filament_switch_sensor %s_tool_start' % name, None)
+            if sensor is not None and sensor.get_status(None).get(
+                    'filament_detected', False):
+                loaded.append('T%d' % tool)
+        if loaded:
+            raise gcmd.error('Unload the filament of %s first: it would ooze '
+                             'onto the levelboard' % ', '.join(loaded))
+
+    def cmd_nozzle_temp_calibrate(self, gcmd):
+        """Measures how far each nozzle grows at printing temperatures."""
+        if not gcmd.get_command_parameters():
+            self._offset_wizard_step(gcmd, 'nozzle', '')
+            return
+        if not gcmd.get_int('BUILDPLATE_REMOVED', 0, minval=0, maxval=1):
+            raise gcmd.error('Remove the build plate and pass BUILDPLATE_REMOVED=1')
+        value = gcmd.get('TOOL', 'ALL').strip().upper()
+        if value not in ('ALL', '0', '1', '2', '3'):
+            raise gcmd.error('TOOL must be ALL or 0..3')
+        tools = list(range(4)) if value == 'ALL' else [int(value)]
+        if self.offset_calibration_hotend_temp <= 0.:
+            raise gcmd.error('This needs offset_calibration_hotend_temp')
+        temps = self._nozzle_temps(gcmd.get('TEMPS', '1'), gcmd.error)
+        self._refuse_while_printing(gcmd)
+        _, _, attached = self._preflight(gcmd)
+        self._require_unloaded(gcmd, tools)
+        def measure(tool):
+            _, _, attached = self._preflight(gcmd)
+            if attached != tool:
+                raise gcmd.error('Attach T%d before offset calibration' % tool)
+            self._with_motion(gcmd, lambda: self._calibrate_nozzle_temps(
+                gcmd, tool, temps))
+        with self._calibration_transaction():
+            self._offset_heat(tools[:self.OFFSET_HEAT_MAX_HOTENDS])
+            try:
+                self._dock_for_offset_reference(gcmd, attached)
+                self._calibrate_offset_reference(gcmd, levelboard=False)
+                self._offset_each_head(tools, measure)
+                if gcmd.get_int('SAVE', 1, minval=0, maxval=1):
+                    self.cmd_save_offsets_json(gcmd)
+            finally:
+                self._stock_pin_approach_z = None
+                self._run('TURN_OFF_HEATERS')
+
+    def cmd_nozzle_temps(self, gcmd):
+        """Shows how far each nozzle grows with heat. CLEAR=1 goes back to the
+        factory's value."""
+        if gcmd.get_int('CLEAR', 0, minval=0, maxval=1):
+            self._refuse_while_printing(gcmd)
+            self.nozzle_shifts = ((),) * 4
+            self.cmd_save_offsets_json(gcmd)
+        gcmd.respond_info('\n'.join('T%d: %s' % (tool, ', '.join(
+            '%.0f C %+.4f mm' % tuple(point) for point in points)
+            or 'factory value') for tool, points in enumerate(
+                self.nozzle_shifts)))
+
     def _calibrate_offset_reference(self, gcmd, levelboard=True):
         # The bed at its calibration temperature before the reference, so the
         # reference and the tools are measured on the same, settled bed.
@@ -2927,15 +3148,9 @@ class Creator5Toolchanger:
                 self._dock_for_offset_reference(gcmd, attached)
                 self._calibrate_offset_reference(gcmd)
                 self._offset_batch_active = True
-                for tool in range(4):
-                    heater = 'extruder' if tool == 0 else 'extruder%d' % tool
-                    self._run('AFC_SELECT_TOOL TOOL=%s' % heater)
-                    self._run('C5_TOOL_OFFSET_CALIBRATE T=%d Z=1 SAVE=0 '
-                              'BUILDPLATE_REMOVED=1' % tool)
-                    self._run('AFC_UNSELECT_TOOL')
-                    self._offset_head_off(tool)
-                    if tool + ahead < 4 and self._offset_heating():
-                        self._offset_heat([tool + ahead], bed=False)
+                self._offset_each_head(range(4), lambda tool: self._run(
+                    'C5_TOOL_OFFSET_CALIBRATE T=%d Z=1 SAVE=0 '
+                    'BUILDPLATE_REMOVED=1' % tool))
                 if save:
                     self.cmd_save_offsets_json(gcmd)
             finally:
@@ -3257,7 +3472,8 @@ class Creator5Toolchanger:
         for line in lines:
             self.gcode.respond_raw('// ' + line)
 
-    def _offset_wizard_step(self, gcmd, step, tool, levelboard=1):
+    def _offset_wizard_step(self, gcmd, step, tool, levelboard=1, nozzle=0):
+        more = ' NOZZLE=1' if nozzle else ''
         cancel = 'Cancel|C5_OFFSET_WIZARD STEP=cancel|error'
         if step == 'tool':
             self._prompt('Tool offset calibration',
@@ -3265,6 +3481,17 @@ class Creator5Toolchanger:
                          ['All tools|C5_OFFSET_WIZARD STEP=plate TOOL=ALL|primary']
                          + ['T%d|C5_OFFSET_WIZARD STEP=plate TOOL=%d|secondary'
                             % (t, t) for t in range(4)],
+                         [cancel])
+            return
+        if step == 'nozzle':
+            self._prompt('Nozzle temperatures',
+                         ['Measures how far each nozzle grows at printing '
+                          'temperatures. Unload the filament and clean the '
+                          'nozzles first. Which tools?'],
+                         ['%s|C5_OFFSET_WIZARD STEP=plate TOOL=%s NOZZLE=1|%s'
+                          % choice for choice in
+                          [('All tools', 'ALL', 'primary')]
+                          + [('T%d' % t, t, 'secondary') for t in range(4)]],
                          [cancel])
             return
         if tool != 'ALL' and tool not in ('0', '1', '2', '3'):
@@ -3276,16 +3503,22 @@ class Creator5Toolchanger:
         if step == 'plate':
             homed = self.printer.lookup_object('toolhead').get_status(
                 self.printer.get_reactor().monotonic())['homed_axes']
-            if tool == 'ALL' and not all(a in homed for a in 'xyz'):
+            if nozzle:
+                self._require_unloaded(
+                    gcmd, range(4) if tool == 'ALL' else [int(tool)])
+            if ((tool == 'ALL' or nozzle)
+                    and not all(a in homed for a in 'xyz')):
                 self._prompt('Home first',
-                             ['All-tool calibration needs the printer homed. '
+                             ['This calibration needs the printer homed. '
                               'Keep the build plate installed while it homes.'],
                              footer=[cancel, 'Home now|C5_OFFSET_WIZARD '
-                                     'STEP=home TOOL=ALL|primary'])
+                                     'STEP=home TOOL=%s%s|primary'
+                                     % (tool, more)])
                 return
             label = 'all tools' if tool == 'ALL' else 'T' + tool
-            nxt = ('STEP=run TOOL=ALL LEVELBOARD=1' if tool == 'ALL'
-                   else 'STEP=probe TOOL=%s' % tool)
+            nxt = ('STEP=run TOOL=%s%s' % (tool, more) if nozzle
+                   else 'STEP=run TOOL=ALL LEVELBOARD=1'
+                   if tool == 'ALL' else 'STEP=probe TOOL=%s' % tool)
             # Room to take the plate out: homing leaves the nozzle just above it
             toolhead = self.printer.lookup_object('toolhead')
             if ('z' in homed
@@ -3311,7 +3544,10 @@ class Creator5Toolchanger:
             return
         if step == 'run':
             self.gcode.respond_raw('// action:prompt_end')
-            if tool == 'ALL':
+            if nozzle:
+                self._run('C5_NOZZLE_TEMP_CALIBRATE TOOL=%s SAVE=1 '
+                          'BUILDPLATE_REMOVED=1' % tool)
+            elif tool == 'ALL':
                 self._run('C5_CALIBRATE_ALL_OFFSETS SAVE=1 BUILDPLATE_REMOVED=1')
             else:
                 # SAVE=1 writes extruder.json itself
@@ -3329,6 +3565,8 @@ class Creator5Toolchanger:
             return
         self._offset_wizard_step(gcmd, step, gcmd.get('TOOL', '').upper(),
                                  gcmd.get_int('LEVELBOARD', 1, minval=0,
+                                              maxval=1),
+                                 gcmd.get_int('NOZZLE', 0, minval=0,
                                               maxval=1))
 
     def cmd_check_build_plate(self, gcmd):
