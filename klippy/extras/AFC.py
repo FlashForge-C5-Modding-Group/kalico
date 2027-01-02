@@ -1462,7 +1462,7 @@ class afc:
                 f"in toolchange: {self.in_toolchange}, POS: "
             )
 
-    def restore_pos(self, move_z_first=True, keep_offsets=False):
+    def restore_pos(self, move_z_first=True, keep_offsets=False, stay_outside=False):
         """
         restore_pos function restores the previous saved position, speed and coord type. The resume uses
         the z_hop value to lift, move to previous x,y coords, then lower to saved z position.
@@ -1470,6 +1470,8 @@ class afc:
         :param move_z_first: Enable to move z before moving x,y
         :param keep_offsets: Keep the current gcode offsets (a different tool was picked up) and
                              return to the saved position in gcode coordinates
+        :param stay_outside: Restore the gcode state only: the head stays where it is (outside the
+                             purge bucket) and the next move of the print takes it to the print
         """
         # Only restore position if a valid position was saved, otherwise just return
         if not self.position_saved:
@@ -1510,9 +1512,10 @@ class afc:
             newpos[2] = self.move_z_pos(target[2] + self.z_hop, "restore_pos")
 
         # Move to previous x,y location
-        newpos[:2] = target[:2]
-        self.gcode_move.move_with_transform(newpos, self._get_resume_speed() )
-        self.function.log_toolhead_pos("Resume prev xy: ")
+        if not stay_outside:
+            newpos[:2] = target[:2]
+            self.gcode_move.move_with_transform(newpos, self._get_resume_speed() )
+            self.function.log_toolhead_pos("Resume prev xy: ")
 
         # Update GCODE STATE variables
         self.gcode_move.base_position       = list(self.base_position)
@@ -1531,11 +1534,12 @@ class afc:
         # Restore the relative E position
         e_diff = self.gcode_move.last_position[3] - self.last_gcode_position[3]
         self.gcode_move.base_position[3] += e_diff
-        self.gcode_move.last_position[:3] = target
+        if not stay_outside:
+            self.gcode_move.last_position[:3] = target
 
-        # Return to previous xyz
-        self.gcode_move.move_with_transform(self.gcode_move.last_position,
-                                            self._get_resume_speedz() )
+            # Return to previous xyz
+            self.gcode_move.move_with_transform(self.gcode_move.last_position,
+                                                self._get_resume_speedz() )
         self.function.log_toolhead_pos(
             f"Resume final z, Error State: {self.error_state}, Is Paused {self.function.is_paused()}, "
             f"Position_saved {self.position_saved}, in toolchange: {self.in_toolchange}, POS: "
@@ -2987,6 +2991,23 @@ class afc:
             self.in_toolchange = was_changing
             self.afcDeltaTime.log_total_time("Total multiplex change time:")
 
+    def _notower_stays_outside(self) -> bool:
+        """
+        True once, right after a notower purge that left the head outside the purge bucket,
+        when the _OC_NOTOWER macro asks for it (variable_stay_outside). The head then waits
+        there and the print's next move takes it to the new start, as it does from a wipe
+        tower, instead of going back to the spot where the last tool stopped.
+        """
+        obj = self.printer.lookup_object('gcode_macro _OC_NOTOWER', None)
+        if obj is None:
+            return False
+        variables = obj.variables
+        outside = int(variables.get('outside', 0)) != 0
+        if outside:
+            # Used up: the next swap has to be purged and leave the bucket again
+            obj.variables = dict(variables, outside=0)
+        return outside and int(variables.get('stay_outside', 0)) != 0
+
     def CHANGE_TOOL(self, cur_lane: AFCLane, purge_length: Optional[float]=None,
                     restore_pos: bool=True, new_extruder_temp: Optional[float]=None, *,
                     gcmd: AFCGcmd) -> None:
@@ -3010,7 +3031,8 @@ class afc:
             try:
                 cur_lane.tool_swap(gcmd)
                 if restore_pos and saved_here:
-                    self.restore_pos(move_z_first=False, keep_offsets=True)
+                    self.restore_pos(move_z_first=False, keep_offsets=True,
+                                     stay_outside=self._notower_stays_outside())
             finally:
                 self.in_toolchange = was_changing
                 self.afcDeltaTime.log_total_time("Total change time:")
